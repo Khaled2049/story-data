@@ -129,6 +129,7 @@ Migration groups correspond to product domains:
 | `000050` | Story memory (`story_memory`) |
 | `000051` | An assistant thread's `plan_mode` |
 | `000052` | Assistant checkpoints (`assistant_checkpoints`) |
+| `000053` | An assistant thread's `edit_mode` |
 
 **Plot events and chapters.** An event's `chapterId` is a chapter of the same
 story or null (unassigned); the store checks this before writing. Deleting a

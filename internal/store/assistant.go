@@ -40,7 +40,9 @@ type AssistantThread struct {
 	// platform default.
 	Model *string `json:"model"`
 	// PlanMode: runs in this thread outline a scene for approval before drafting.
-	PlanMode     bool      `json:"planMode"`
+	PlanMode bool `json:"planMode"`
+	// EditMode: "ask", "auto" (small editor edits save without a card) or "read_only".
+	EditMode     string    `json:"editMode"`
 	MessageCount int       `json:"messageCount"`
 	CreatedAt    time.Time `json:"createdAt"`
 	UpdatedAt    time.Time `json:"updatedAt"`
@@ -50,6 +52,7 @@ type AssistantThreadInput struct {
 	Title    string  `json:"title"`
 	Model    *string `json:"model,omitempty"`
 	PlanMode bool    `json:"planMode,omitempty"`
+	EditMode string  `json:"editMode,omitempty"`
 }
 
 // AssistantThreadPatch changes only the fields present. An empty Model clears
@@ -59,6 +62,7 @@ type AssistantThreadPatch struct {
 	Archived *bool   `json:"archived,omitempty"`
 	Model    *string `json:"model,omitempty"`
 	PlanMode *bool   `json:"planMode,omitempty"`
+	EditMode *string `json:"editMode,omitempty"`
 }
 
 type AssistantThreadPage struct {
@@ -119,6 +123,9 @@ func normalizeAssistantTitle(title string, useDefault bool) (string, bool) {
 // assistantModelPattern mirrors the migration's CHECK; creditProxy decides
 // which models may actually run.
 var assistantModelPattern = regexp.MustCompile(`^(gemini|anthropic|openai)/[A-Za-z0-9][A-Za-z0-9._:-]*$`)
+
+// KEEP IN SYNC with the migration's CHECK and the frontend's edit modes.
+var assistantEditModes = map[string]bool{"ask": true, "auto": true, "read_only": true}
 
 func validAssistantModel(model string) bool {
 	return len(model) <= assistantModelLimit && assistantModelPattern.MatchString(model)
@@ -192,7 +199,7 @@ func assistantMessageFingerprint(in AssistantMessageInput) string {
 func scanAssistantThread(row pgx.Row) (AssistantThread, error) {
 	var x AssistantThread
 	var id, storyID uuid.UUID
-	err := row.Scan(&id, &storyID, &x.Title, &x.Revision, &x.ArchivedAt, &x.Model, &x.PlanMode, &x.MessageCount, &x.CreatedAt, &x.UpdatedAt)
+	err := row.Scan(&id, &storyID, &x.Title, &x.Revision, &x.ArchivedAt, &x.Model, &x.PlanMode, &x.EditMode, &x.MessageCount, &x.CreatedAt, &x.UpdatedAt)
 	x.ID, x.StoryID = id.String(), storyID.String()
 	return x, err
 }
@@ -205,7 +212,7 @@ func scanAssistantMessage(row pgx.Row) (AssistantMessage, error) {
 	return x, err
 }
 
-const assistantThreadSelect = `SELECT t.id,t.story_id,t.title,t.revision,t.archived_at,t.model,t.plan_mode,
+const assistantThreadSelect = `SELECT t.id,t.story_id,t.title,t.revision,t.archived_at,t.model,t.plan_mode,t.edit_mode,
   (SELECT count(*) FROM assistant_messages m WHERE m.thread_id=t.id),t.created_at,t.updated_at
   FROM assistant_threads t JOIN stories s ON s.id=t.story_id`
 
@@ -227,9 +234,15 @@ func (s *Store) CreateAssistantThread(ctx context.Context, storyID, owner string
 		return AssistantThread{}, ErrValidation
 	}
 	id := uuid.New()
-	row := s.db.QueryRow(ctx, `INSERT INTO assistant_threads (id,story_id,title,model,plan_mode)
-  SELECT $1,s.id,$2,$5,$6 FROM stories s WHERE s.id=$3 AND s.owner_id=$4
-  RETURNING id,story_id,title,revision,archived_at,model,plan_mode,0,created_at,updated_at`, id, title, storyID, owner, in.Model, in.PlanMode)
+	if in.EditMode == "" {
+		in.EditMode = "ask"
+	}
+	if !assistantEditModes[in.EditMode] {
+		return AssistantThread{}, ErrValidation
+	}
+	row := s.db.QueryRow(ctx, `INSERT INTO assistant_threads (id,story_id,title,model,plan_mode,edit_mode)
+  SELECT $1,s.id,$2,$5,$6,$7 FROM stories s WHERE s.id=$3 AND s.owner_id=$4
+  RETURNING id,story_id,title,revision,archived_at,model,plan_mode,edit_mode,0,created_at,updated_at`, id, title, storyID, owner, in.Model, in.PlanMode, in.EditMode)
 	x, err := scanAssistantThread(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AssistantThread{}, ErrNotFound
@@ -300,7 +313,10 @@ func (s *Store) GetAssistantThread(ctx context.Context, storyID, threadID, owner
 }
 
 func (s *Store) UpdateAssistantThread(ctx context.Context, storyID, threadID, owner string, revision int64, in AssistantThreadPatch) (AssistantThread, error) {
-	if in.Title == nil && in.Archived == nil && in.Model == nil && in.PlanMode == nil {
+	if in.Title == nil && in.Archived == nil && in.Model == nil && in.PlanMode == nil && in.EditMode == nil {
+		return AssistantThread{}, ErrValidation
+	}
+	if in.EditMode != nil && !assistantEditModes[*in.EditMode] {
 		return AssistantThread{}, ErrValidation
 	}
 	if in.Model != nil && *in.Model != "" && !validAssistantModel(*in.Model) {
@@ -319,11 +335,12 @@ func (s *Store) UpdateAssistantThread(ctx context.Context, storyID, threadID, ow
   archived_at=CASE WHEN $2::boolean IS NULL THEN t.archived_at WHEN $2 THEN COALESCE(t.archived_at,now()) ELSE NULL END,
   model=CASE WHEN $7::text IS NULL THEN t.model ELSE NULLIF($7,'') END,
   plan_mode=COALESCE($8,t.plan_mode),
+  edit_mode=COALESCE($9,t.edit_mode),
   revision=t.revision+1,updated_at=now()
   FROM stories s
   WHERE t.id=$3 AND t.story_id=$4 AND t.story_id=s.id AND s.owner_id=$5 AND t.revision=$6
-  RETURNING t.id,t.story_id,t.title,t.revision,t.archived_at,t.model,t.plan_mode,
-    (SELECT count(*) FROM assistant_messages m WHERE m.thread_id=t.id),t.created_at,t.updated_at`, title, in.Archived, threadID, storyID, owner, revision, in.Model, in.PlanMode)
+  RETURNING t.id,t.story_id,t.title,t.revision,t.archived_at,t.model,t.plan_mode,t.edit_mode,
+    (SELECT count(*) FROM assistant_messages m WHERE m.thread_id=t.id),t.created_at,t.updated_at`, title, in.Archived, threadID, storyID, owner, revision, in.Model, in.PlanMode, in.EditMode)
 	x, err := scanAssistantThread(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AssistantThread{}, s.classifyAssistantThreadWrite(ctx, storyID, threadID, owner)

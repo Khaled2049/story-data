@@ -243,3 +243,29 @@ func TestAssistantThreadPlanMode(t *testing.T) {
 	}
 	call(t, http.MethodPatch, url, bob, map[string]any{"planMode": true}, ifMatch(rev+1)).expect(http.StatusNotFound)
 }
+
+func TestAssistantThreadEditMode(t *testing.T) {
+	reset(t)
+	story := newStory(t, alice, "Edit Mode")
+	base := "/v1/stories/" + story["id"].(string) + "/assistant-threads"
+
+	plain := call(t, http.MethodPost, base, alice, map[string]any{}).expect(http.StatusCreated).json()
+	if plain["editMode"] != "ask" {
+		t.Fatalf("a new thread asks by default, got %v", plain["editMode"])
+	}
+	call(t, http.MethodPost, base, alice, map[string]any{"editMode": "yolo"}).expect(http.StatusUnprocessableEntity)
+	thread := call(t, http.MethodPost, base, alice, map[string]any{"editMode": "read_only"}).expect(http.StatusCreated).json()
+	if thread["editMode"] != "read_only" {
+		t.Fatalf("created editMode = %v", thread["editMode"])
+	}
+	url := base + "/" + thread["id"].(string)
+	rev := int64(thread["revision"].(float64))
+	call(t, http.MethodPatch, url, alice, map[string]any{"editMode": "always"}, ifMatch(rev)).expect(http.StatusUnprocessableEntity)
+	auto := call(t, http.MethodPatch, url, alice, map[string]any{"editMode": "auto"}, ifMatch(rev)).expect(http.StatusOK).json()
+	rev = int64(auto["revision"].(float64))
+	renamed := call(t, http.MethodPatch, url, alice, map[string]any{"title": "Polish"}, ifMatch(rev)).expect(http.StatusOK).json()
+	if renamed["editMode"] != "auto" || get(t, url, alice).expect(http.StatusOK).json()["editMode"] != "auto" {
+		t.Fatalf("editMode did not stick: %v", renamed)
+	}
+	call(t, http.MethodPatch, url, bob, map[string]any{"editMode": "ask"}, ifMatch(rev+1)).expect(http.StatusNotFound)
+}
