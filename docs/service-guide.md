@@ -125,6 +125,8 @@ Migration groups correspond to product domains:
 | `000040` | Plot event dependencies are `requires` only, with `out_of_order_ok` |
 | `000041`–`000042` | Plot events lose `tension_level`, `time_constraint` and dependencies (`plot_event_dependencies`) |
 | `000043`–`000047` | Story voice profiles, note history, passive learning and its rate state (`000046` added a chapter-save job queue; `000047` drops it and adds the learning claim) |
+| `000049` | An assistant thread's chosen `model` |
+| `000050` | Story memory (`story_memory`) |
 
 **Plot events and chapters.** An event's `chapterId` is a chapter of the same
 story or null (unassigned); the store checks this before writing. Deleting a
@@ -817,6 +819,22 @@ after a successful claim, and the pass runs only with that claim, so concurrent
 saves cannot each spend quota. There is no chapter-save job queue: the editor
 starts learning, throttled per story. Malformed, weak or stale proposals leave
 the profile unchanged.
+
+## Private story memory
+
+`GET /v1/stories/{id}/memory` returns the owner's story memory, or an empty
+list at revision 0. `PUT` replaces the whole list with `If-Match: 0` for the
+first save or the latest revision after that. Each entry has a UUID, a
+`section` (`rules`, `world`, `timeline`, `style`, `notes`), 1–500 characters
+of `text` and an `origin` (`writer`, or `assistant` for an accepted
+suggestion); at most 50 entries and 6,000 characters in all. An existing
+entry's origin cannot change. The server assigns each entry a `revision`: 1
+when new, bumped when its text or section changes. The assistant binds a
+proposed update to that revision, so the browser can refuse a stale one
+without the whole document's revision. Memory is owner-only, `no-store`, and
+cascades on story deletion; it is not in any public or reader API and recs
+never reads it. Agents may `GET` it with a service credential; nothing but the
+writer's own token writes it.
 
 ## Writer agreement
 

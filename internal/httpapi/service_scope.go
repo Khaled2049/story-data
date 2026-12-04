@@ -26,6 +26,7 @@ var serviceRoutes = []struct{ method, pattern string }{
 	{http.MethodGet, "/v1/stories/*/plots/*"},
 	{http.MethodGet, "/v1/stories/*/voice-profile"},
 	{http.MethodPost, "/v1/stories/*/voice-profile/agent-note"},
+	{http.MethodGet, "/v1/stories/*/memory"},
 	{http.MethodGet, "/v1/stories/*/assistant-threads/*"},
 	{http.MethodGet, "/v1/stories/*/assistant-threads/*/messages"},
 }

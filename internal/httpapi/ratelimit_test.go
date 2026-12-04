@@ -150,6 +150,7 @@ func TestServiceRouteAllowlist(t *testing.T) {
 		"PATCH " + story + "/chapters/c1":                 "",
 		"GET " + story + "/plots/p1":                      "",
 		"POST " + story + "/voice-profile/agent-note":     "",
+		"GET " + story + "/memory":                        "",
 		"GET " + story + "/assistant-threads/t1/messages": "",
 	}
 	refused := []string{
@@ -161,6 +162,7 @@ func TestServiceRouteAllowlist(t *testing.T) {
 		"POST " + story + "/assistant-threads",
 		"GET " + story + "/context",
 		"GET " + story + "/voice-profile/extra",
+		"PUT " + story + "/memory",
 		"GET /v1/stories//chapters",
 		"POST /v1/me/writer-agreement",
 		"GET /v1/me/reading-history",
