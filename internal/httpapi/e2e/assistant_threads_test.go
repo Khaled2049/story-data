@@ -212,3 +212,34 @@ func TestAssistantThreadModelChoice(t *testing.T) {
 	call(t, http.MethodPatch, url, bob, map[string]any{"model": "gemini/gemini-2.5-pro"}, ifMatch(rev)).
 		expect(http.StatusNotFound)
 }
+
+func TestAssistantThreadPlanMode(t *testing.T) {
+	reset(t)
+	story := newStory(t, alice, "Plan Mode")
+	base := "/v1/stories/" + story["id"].(string) + "/assistant-threads"
+
+	plain := call(t, http.MethodPost, base, alice, map[string]any{}).expect(http.StatusCreated).json()
+	if plain["planMode"] != false {
+		t.Fatalf("a new thread starts outside plan mode, got %v", plain["planMode"])
+	}
+	thread := call(t, http.MethodPost, base, alice, map[string]any{"planMode": true}).expect(http.StatusCreated).json()
+	if thread["planMode"] != true {
+		t.Fatalf("created planMode = %v", thread["planMode"])
+	}
+	url := base + "/" + thread["id"].(string)
+
+	// Other patches leave it alone; an explicit false turns it off.
+	rev := int64(thread["revision"].(float64))
+	renamed := call(t, http.MethodPatch, url, alice, map[string]any{"title": "Outline first"}, ifMatch(rev)).
+		expect(http.StatusOK).json()
+	if renamed["planMode"] != true {
+		t.Fatalf("rename changed planMode to %v", renamed["planMode"])
+	}
+	rev = int64(renamed["revision"].(float64))
+	off := call(t, http.MethodPatch, url, alice, map[string]any{"planMode": false}, ifMatch(rev)).
+		expect(http.StatusOK).json()
+	if off["planMode"] != false || get(t, url, alice).expect(http.StatusOK).json()["planMode"] != false {
+		t.Fatalf("planMode did not turn off: %v", off)
+	}
+	call(t, http.MethodPatch, url, bob, map[string]any{"planMode": true}, ifMatch(rev+1)).expect(http.StatusNotFound)
+}

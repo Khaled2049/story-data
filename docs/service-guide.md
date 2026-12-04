@@ -127,6 +127,7 @@ Migration groups correspond to product domains:
 | `000043`–`000047` | Story voice profiles, note history, passive learning and its rate state (`000046` added a chapter-save job queue; `000047` drops it and adds the learning claim) |
 | `000049` | An assistant thread's chosen `model` |
 | `000050` | Story memory (`story_memory`) |
+| `000051` | An assistant thread's `plan_mode` |
 
 **Plot events and chapters.** An event's `chapterId` is a chapter of the same
 story or null (unassigned); the store checks this before writing. Deleting a
