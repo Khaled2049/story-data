@@ -1,0 +1,61 @@
+package e2e
+
+import (
+	"net/http"
+	"testing"
+)
+
+func TestAssistantCheckpointsAndTruncate(t *testing.T) {
+	reset(t)
+	story := newStory(t, alice, "Checkpoints")
+	base := "/v1/stories/" + story["id"].(string) + "/assistant-threads"
+	thread := call(t, http.MethodPost, base, alice, map[string]any{}).expect(http.StatusCreated).json()
+	tb := base + "/" + thread["id"].(string)
+	for _, key := range []string{"u1", "a1", "u2", "a2"} {
+		role := "user"
+		if key[0] == 'a' {
+			role = "assistant"
+		}
+		call(t, http.MethodPost, tb+"/messages", alice, map[string]any{
+			"role": role, "idempotencyKey": key,
+			"parts": []map[string]any{{"type": "text", "text": key}},
+		}).expect(http.StatusCreated)
+	}
+	item := map[string]any{"kind": "character", "op": "update", "entityId": "c1", "label": "Mina",
+		"before": map[string]any{"name": "Mina"}, "afterRevision": 2}
+	body := map[string]any{"messageKey": "a1", "approvalId": "approval-1", "items": []any{item}}
+	first := call(t, http.MethodPost, tb+"/checkpoints", alice, body).expect(http.StatusCreated).json()
+	// Retrying the same approval returns the first record.
+	if again := call(t, http.MethodPost, tb+"/checkpoints", alice, body).expect(http.StatusOK).json(); again["id"] != first["id"] {
+		t.Fatalf("replay = %v", again)
+	}
+	call(t, http.MethodPost, tb+"/checkpoints", alice, map[string]any{"messageKey": "a2", "approvalId": "approval-2",
+		"items": []any{map[string]any{"kind": "character", "op": "create", "entityId": "c2", "label": "Tobias", "afterRevision": 1}}}).
+		expect(http.StatusCreated)
+	for _, bad := range []map[string]any{
+		{"kind": "story", "op": "update", "entityId": "x", "label": "x", "before": map[string]any{}, "afterRevision": 1},
+		{"kind": "place", "op": "update", "entityId": "x", "label": "x", "afterRevision": 1},
+		{"kind": "place", "op": "create", "entityId": "x", "label": "x", "before": map[string]any{}, "afterRevision": 1},
+		{"kind": "event", "op": "create", "entityId": "x", "label": "x", "afterRevision": 1},
+	} {
+		call(t, http.MethodPost, tb+"/checkpoints", alice, map[string]any{"messageKey": "a1", "approvalId": "bad", "items": []any{bad}}).
+			expect(http.StatusUnprocessableEntity)
+	}
+	get(t, tb+"/checkpoints", bob).expect(http.StatusNotFound)
+
+	rewind := tb + "/checkpoints/" + first["id"].(string) + "/rewind"
+	results := map[string]any{"results": []any{map[string]any{"index": 0, "status": "restored"}}}
+	done := call(t, http.MethodPost, rewind, alice, results).expect(http.StatusOK).json()
+	if done["rewoundAt"] == nil {
+		t.Fatalf("rewound = %v", done)
+	}
+	call(t, http.MethodPost, rewind, alice, results).expect(http.StatusConflict)
+
+	// Cutting back to u2 removes it, a2 and a2's checkpoint; a1's stays.
+	call(t, http.MethodPost, tb+"/truncate", alice, map[string]any{"fromMessageKey": "u2"}).expect(http.StatusOK)
+	if n := len(get(t, tb+"/messages", alice).expect(http.StatusOK).json()["messages"].([]any)); n != 2 {
+		t.Fatalf("messages after truncate = %d", n)
+	}
+	call(t, http.MethodPost, tb+"/truncate", alice, map[string]any{"fromMessageKey": "nope"}).expect(http.StatusNotFound)
+	call(t, http.MethodPost, tb+"/truncate", bob, map[string]any{"fromMessageKey": "u1"}).expect(http.StatusNotFound)
+}

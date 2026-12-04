@@ -128,6 +128,7 @@ Migration groups correspond to product domains:
 | `000049` | An assistant thread's chosen `model` |
 | `000050` | Story memory (`story_memory`) |
 | `000051` | An assistant thread's `plan_mode` |
+| `000052` | Assistant checkpoints (`assistant_checkpoints`) |
 
 **Plot events and chapters.** An event's `chapterId` is a chapter of the same
 story or null (unassigned); the store checks this before writing. Deleting a
@@ -836,6 +837,26 @@ without the whole document's revision. Memory is owner-only, `no-store`, and
 cascades on story deletion; it is not in any public or reader API and recs
 never reads it. Agents may `GET` it with a service credential; nothing but the
 writer's own token writes it.
+
+## Assistant checkpoints
+
+A checkpoint records what one approved assistant change wrote, so the writer
+can rewind it. The browser posts it after applying the change:
+`POST /v1/stories/{id}/assistant-threads/{threadId}/checkpoints` with the
+assistant message's idempotency key (`messageKey`), the `approvalId` and 1–10
+`items`. Each item names a `kind` (`chapter`, `character`, `place`, `plot`,
+`event`, `memory`), `op` (`create` with `before: null`, or `update` with the
+whole prior record as an object), `entityId`, `plotLineId` for events, a
+`label` and the `afterRevision` the write produced; at most 512 KiB of items.
+The server checks the shape only and never interprets `before`. A repeated
+approval returns the first record (200, not 201). `GET …/checkpoints` lists a
+thread's checkpoints oldest first. Rewinding happens in the browser, which
+re-reads each record and restores it only if it is still at `afterRevision`;
+`POST …/checkpoints/{checkpointId}/rewind` then records the per-item results
+once (a second call is 409). `POST …/assistant-threads/{threadId}/truncate`
+with `fromMessageKey` deletes that message, every later one and their
+checkpoints in one transaction. All of it is owner-only and cascades with the
+thread.
 
 ## Writer agreement
 

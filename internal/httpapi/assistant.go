@@ -36,6 +36,21 @@ func (s *Server) assistantThreads(w http.ResponseWriter, r *http.Request, uid, s
 		s.assistantMessageCollection(w, r, uid, storyID, threadID)
 		return
 	}
+	if len(p) == 4 && p[3] == "checkpoints" {
+		s.assistantCheckpointCollection(w, r, uid, storyID, threadID)
+		return
+	}
+	if len(p) == 6 && p[3] == "checkpoints" && p[5] == "rewind" {
+		if !uuidPath(w, p[4]) {
+			return
+		}
+		s.assistantCheckpointRewind(w, r, uid, storyID, threadID, p[4])
+		return
+	}
+	if len(p) == 4 && p[3] == "truncate" {
+		s.assistantThreadTruncate(w, r, uid, storyID, threadID)
+		return
+	}
 	if len(p) == 5 && p[3] == "messages" {
 		if !uuidPath(w, p[4]) {
 			return
@@ -143,5 +158,54 @@ func (s *Server) assistantMessageResource(w http.ResponseWriter, r *http.Request
 		return
 	}
 	x, err := s.store.UpdateAssistantMessage(r.Context(), storyID, threadID, messageID, uid, rev, in)
+	respond(w, x, err)
+}
+
+func (s *Server) assistantCheckpointCollection(w http.ResponseWriter, r *http.Request, uid, storyID, threadID string) {
+	switch r.Method {
+	case http.MethodGet:
+		x, err := s.store.ListAssistantCheckpoints(r.Context(), storyID, threadID, uid)
+		respond(w, x, err)
+	case http.MethodPost:
+		var in store.AssistantCheckpointInput
+		if !decode(w, r, &in) {
+			return
+		}
+		x, created, err := s.store.CreateAssistantCheckpoint(r.Context(), storyID, threadID, uid, in)
+		if err != nil {
+			respond(w, nil, err)
+		} else if created {
+			write(w, http.StatusCreated, x)
+		} else {
+			write(w, http.StatusOK, x)
+		}
+	default:
+		method(w)
+	}
+}
+
+func (s *Server) assistantCheckpointRewind(w http.ResponseWriter, r *http.Request, uid, storyID, threadID, checkpointID string) {
+	if r.Method != http.MethodPost {
+		method(w)
+		return
+	}
+	var in store.AssistantCheckpointRewind
+	if !decode(w, r, &in) {
+		return
+	}
+	x, err := s.store.RewindAssistantCheckpoint(r.Context(), storyID, threadID, checkpointID, uid, in)
+	respond(w, x, err)
+}
+
+func (s *Server) assistantThreadTruncate(w http.ResponseWriter, r *http.Request, uid, storyID, threadID string) {
+	if r.Method != http.MethodPost {
+		method(w)
+		return
+	}
+	var in store.AssistantThreadTruncate
+	if !decode(w, r, &in) {
+		return
+	}
+	x, err := s.store.TruncateAssistantThread(r.Context(), storyID, threadID, uid, in)
 	respond(w, x, err)
 }
