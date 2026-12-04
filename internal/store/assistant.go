@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -26,26 +27,34 @@ const (
 	assistantPartsLimit       = 256 * 1024
 	assistantMetadataLimit    = 64 * 1024
 	assistantPartCountLimit   = 64
+	assistantModelLimit       = 120
 )
 
 type AssistantThread struct {
-	ID           string     `json:"id"`
-	StoryID      string     `json:"storyId"`
-	Title        string     `json:"title"`
-	Revision     int64      `json:"revision"`
-	ArchivedAt   *time.Time `json:"archivedAt,omitempty"`
-	MessageCount int        `json:"messageCount"`
-	CreatedAt    time.Time  `json:"createdAt"`
-	UpdatedAt    time.Time  `json:"updatedAt"`
+	ID         string     `json:"id"`
+	StoryID    string     `json:"storyId"`
+	Title      string     `json:"title"`
+	Revision   int64      `json:"revision"`
+	ArchivedAt *time.Time `json:"archivedAt,omitempty"`
+	// Model is the writer's chosen model, "provider/model"; null means the
+	// platform default.
+	Model        *string   `json:"model"`
+	MessageCount int       `json:"messageCount"`
+	CreatedAt    time.Time `json:"createdAt"`
+	UpdatedAt    time.Time `json:"updatedAt"`
 }
 
 type AssistantThreadInput struct {
-	Title string `json:"title"`
+	Title string  `json:"title"`
+	Model *string `json:"model,omitempty"`
 }
 
+// AssistantThreadPatch changes only the fields present. An empty Model clears
+// the choice back to the platform default.
 type AssistantThreadPatch struct {
 	Title    *string `json:"title,omitempty"`
 	Archived *bool   `json:"archived,omitempty"`
+	Model    *string `json:"model,omitempty"`
 }
 
 type AssistantThreadPage struct {
@@ -101,6 +110,14 @@ func normalizeAssistantTitle(title string, useDefault bool) (string, bool) {
 		title = "New conversation"
 	}
 	return title, title != "" && len([]rune(title)) <= assistantTitleLimit
+}
+
+// assistantModelPattern mirrors the migration's CHECK; creditProxy decides
+// which models may actually run.
+var assistantModelPattern = regexp.MustCompile(`^(gemini|anthropic|openai)/[A-Za-z0-9][A-Za-z0-9._:-]*$`)
+
+func validAssistantModel(model string) bool {
+	return len(model) <= assistantModelLimit && assistantModelPattern.MatchString(model)
 }
 
 func validAssistantParts(raw json.RawMessage) bool {
@@ -171,7 +188,7 @@ func assistantMessageFingerprint(in AssistantMessageInput) string {
 func scanAssistantThread(row pgx.Row) (AssistantThread, error) {
 	var x AssistantThread
 	var id, storyID uuid.UUID
-	err := row.Scan(&id, &storyID, &x.Title, &x.Revision, &x.ArchivedAt, &x.MessageCount, &x.CreatedAt, &x.UpdatedAt)
+	err := row.Scan(&id, &storyID, &x.Title, &x.Revision, &x.ArchivedAt, &x.Model, &x.MessageCount, &x.CreatedAt, &x.UpdatedAt)
 	x.ID, x.StoryID = id.String(), storyID.String()
 	return x, err
 }
@@ -184,7 +201,7 @@ func scanAssistantMessage(row pgx.Row) (AssistantMessage, error) {
 	return x, err
 }
 
-const assistantThreadSelect = `SELECT t.id,t.story_id,t.title,t.revision,t.archived_at,
+const assistantThreadSelect = `SELECT t.id,t.story_id,t.title,t.revision,t.archived_at,t.model,
   (SELECT count(*) FROM assistant_messages m WHERE m.thread_id=t.id),t.created_at,t.updated_at
   FROM assistant_threads t JOIN stories s ON s.id=t.story_id`
 
@@ -199,10 +216,16 @@ func (s *Store) CreateAssistantThread(ctx context.Context, storyID, owner string
 	if !ok {
 		return AssistantThread{}, ErrValidation
 	}
+	if in.Model != nil && *in.Model == "" {
+		in.Model = nil
+	}
+	if in.Model != nil && !validAssistantModel(*in.Model) {
+		return AssistantThread{}, ErrValidation
+	}
 	id := uuid.New()
-	row := s.db.QueryRow(ctx, `INSERT INTO assistant_threads (id,story_id,title)
-  SELECT $1,s.id,$2 FROM stories s WHERE s.id=$3 AND s.owner_id=$4
-  RETURNING id,story_id,title,revision,archived_at,0,created_at,updated_at`, id, title, storyID, owner)
+	row := s.db.QueryRow(ctx, `INSERT INTO assistant_threads (id,story_id,title,model)
+  SELECT $1,s.id,$2,$5 FROM stories s WHERE s.id=$3 AND s.owner_id=$4
+  RETURNING id,story_id,title,revision,archived_at,model,0,created_at,updated_at`, id, title, storyID, owner, in.Model)
 	x, err := scanAssistantThread(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AssistantThread{}, ErrNotFound
@@ -273,7 +296,10 @@ func (s *Store) GetAssistantThread(ctx context.Context, storyID, threadID, owner
 }
 
 func (s *Store) UpdateAssistantThread(ctx context.Context, storyID, threadID, owner string, revision int64, in AssistantThreadPatch) (AssistantThread, error) {
-	if in.Title == nil && in.Archived == nil {
+	if in.Title == nil && in.Archived == nil && in.Model == nil {
+		return AssistantThread{}, ErrValidation
+	}
+	if in.Model != nil && *in.Model != "" && !validAssistantModel(*in.Model) {
 		return AssistantThread{}, ErrValidation
 	}
 	var title *string
@@ -287,11 +313,12 @@ func (s *Store) UpdateAssistantThread(ctx context.Context, storyID, threadID, ow
 	row := s.db.QueryRow(ctx, `UPDATE assistant_threads t SET
   title=COALESCE($1,t.title),
   archived_at=CASE WHEN $2::boolean IS NULL THEN t.archived_at WHEN $2 THEN COALESCE(t.archived_at,now()) ELSE NULL END,
+  model=CASE WHEN $7::text IS NULL THEN t.model ELSE NULLIF($7,'') END,
   revision=t.revision+1,updated_at=now()
   FROM stories s
   WHERE t.id=$3 AND t.story_id=$4 AND t.story_id=s.id AND s.owner_id=$5 AND t.revision=$6
-  RETURNING t.id,t.story_id,t.title,t.revision,t.archived_at,
-    (SELECT count(*) FROM assistant_messages m WHERE m.thread_id=t.id),t.created_at,t.updated_at`, title, in.Archived, threadID, storyID, owner, revision)
+  RETURNING t.id,t.story_id,t.title,t.revision,t.archived_at,t.model,
+    (SELECT count(*) FROM assistant_messages m WHERE m.thread_id=t.id),t.created_at,t.updated_at`, title, in.Archived, threadID, storyID, owner, revision, in.Model)
 	x, err := scanAssistantThread(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AssistantThread{}, s.classifyAssistantThreadWrite(ctx, storyID, threadID, owner)
