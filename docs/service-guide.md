@@ -130,6 +130,7 @@ Migration groups correspond to product domains:
 | `000051` | An assistant thread's `plan_mode` |
 | `000052` | Assistant checkpoints (`assistant_checkpoints`) |
 | `000053` | An assistant thread's `edit_mode` |
+| `000054` | An assistant thread's `/compact` summary (`summary`, `summary_through`) |
 
 **Plot events and chapters.** An event's `chapterId` is a chapter of the same
 story or null (unassigned); the store checks this before writing. Deleting a
@@ -858,6 +859,18 @@ once (a second call is 409). `POST …/assistant-threads/{threadId}/truncate`
 with `fromMessageKey` deletes that message, every later one and their
 checkpoints in one transaction. All of it is owner-only and cascades with the
 thread.
+
+## Assistant thread summary
+
+`PUT /v1/stories/{id}/assistant-threads/{threadId}/summary
+{summary, throughSequence}` stores what the assistant's `/compact` folded the
+conversation into, up to that message sequence. taleTribe-agents calls it with
+the service token (it is on the service allowlist). It does not bump the
+thread revision, refuses a summary over 8,000 characters, and answers 409 if
+`throughSequence` moves backwards or past the last message. Truncating a
+thread clears a summary that covered a deleted message, and resets
+`next_message_sequence` so sequences stay contiguous: the agents' history
+window is computed from `messageCount`.
 
 ## Writer agreement
 

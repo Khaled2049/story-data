@@ -59,3 +59,45 @@ func TestAssistantCheckpointsAndTruncate(t *testing.T) {
 	call(t, http.MethodPost, tb+"/truncate", alice, map[string]any{"fromMessageKey": "nope"}).expect(http.StatusNotFound)
 	call(t, http.MethodPost, tb+"/truncate", bob, map[string]any{"fromMessageKey": "u1"}).expect(http.StatusNotFound)
 }
+
+func TestAssistantThreadSummary(t *testing.T) {
+	reset(t)
+	story := newStory(t, alice, "Compact")
+	base := "/v1/stories/" + story["id"].(string) + "/assistant-threads"
+	thread := call(t, http.MethodPost, base, alice, map[string]any{}).expect(http.StatusCreated).json()
+	tb := base + "/" + thread["id"].(string)
+	post := func(key string) map[string]any {
+		role := "user"
+		if key[0] == 'a' {
+			role = "assistant"
+		}
+		return call(t, http.MethodPost, tb+"/messages", alice, map[string]any{
+			"role": role, "idempotencyKey": key,
+			"parts": []map[string]any{{"type": "text", "text": key}},
+		}).expect(http.StatusCreated).json()
+	}
+	for _, key := range []string{"u1", "a1", "u2", "a2"} {
+		post(key)
+	}
+	summary := func(text string, through int) response {
+		return call(t, http.MethodPut, tb+"/summary", alice, map[string]any{"summary": text, "throughSequence": through})
+	}
+	summary("", 2).expect(http.StatusUnprocessableEntity)
+	summary("Too far.", 5).expect(http.StatusConflict)
+	set := summary("Mina wants the lamp lit.", 2).expect(http.StatusOK).json()
+	if set["summary"] != "Mina wants the lamp lit." || set["summaryThrough"].(float64) != 2 || set["revision"] != thread["revision"] {
+		t.Fatalf("summary = %v", set)
+	}
+	summary("Older.", 1).expect(http.StatusConflict)
+	call(t, http.MethodPut, tb+"/summary", bob, map[string]any{"summary": "x", "throughSequence": 2}).expect(http.StatusNotFound)
+
+	// Truncating below the summary drops it and reuses the sequence numbers.
+	summary("Through a2.", 4).expect(http.StatusOK)
+	cut := call(t, http.MethodPost, tb+"/truncate", alice, map[string]any{"fromMessageKey": "u2"}).expect(http.StatusOK).json()
+	if cut["summary"] != nil || cut["summaryThrough"] != nil {
+		t.Fatalf("summary survived truncate: %v", cut)
+	}
+	if seq := post("u3")["sequence"].(float64); seq != 3 {
+		t.Fatalf("sequence after truncate = %v, want 3", seq)
+	}
+}

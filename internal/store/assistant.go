@@ -42,10 +42,13 @@ type AssistantThread struct {
 	// PlanMode: runs in this thread outline a scene for approval before drafting.
 	PlanMode bool `json:"planMode"`
 	// EditMode: "ask", "auto" (small editor edits save without a card) or "read_only".
-	EditMode     string    `json:"editMode"`
-	MessageCount int       `json:"messageCount"`
-	CreatedAt    time.Time `json:"createdAt"`
-	UpdatedAt    time.Time `json:"updatedAt"`
+	EditMode string `json:"editMode"`
+	// Summary is what /compact folded messages up to SummaryThrough into.
+	Summary        *string   `json:"summary"`
+	SummaryThrough *int64    `json:"summaryThrough"`
+	MessageCount   int       `json:"messageCount"`
+	CreatedAt      time.Time `json:"createdAt"`
+	UpdatedAt      time.Time `json:"updatedAt"`
 }
 
 type AssistantThreadInput struct {
@@ -199,7 +202,7 @@ func assistantMessageFingerprint(in AssistantMessageInput) string {
 func scanAssistantThread(row pgx.Row) (AssistantThread, error) {
 	var x AssistantThread
 	var id, storyID uuid.UUID
-	err := row.Scan(&id, &storyID, &x.Title, &x.Revision, &x.ArchivedAt, &x.Model, &x.PlanMode, &x.EditMode, &x.MessageCount, &x.CreatedAt, &x.UpdatedAt)
+	err := row.Scan(&id, &storyID, &x.Title, &x.Revision, &x.ArchivedAt, &x.Model, &x.PlanMode, &x.EditMode, &x.Summary, &x.SummaryThrough, &x.MessageCount, &x.CreatedAt, &x.UpdatedAt)
 	x.ID, x.StoryID = id.String(), storyID.String()
 	return x, err
 }
@@ -212,7 +215,7 @@ func scanAssistantMessage(row pgx.Row) (AssistantMessage, error) {
 	return x, err
 }
 
-const assistantThreadSelect = `SELECT t.id,t.story_id,t.title,t.revision,t.archived_at,t.model,t.plan_mode,t.edit_mode,
+const assistantThreadSelect = `SELECT t.id,t.story_id,t.title,t.revision,t.archived_at,t.model,t.plan_mode,t.edit_mode,t.summary,t.summary_through,
   (SELECT count(*) FROM assistant_messages m WHERE m.thread_id=t.id),t.created_at,t.updated_at
   FROM assistant_threads t JOIN stories s ON s.id=t.story_id`
 
@@ -242,7 +245,7 @@ func (s *Store) CreateAssistantThread(ctx context.Context, storyID, owner string
 	}
 	row := s.db.QueryRow(ctx, `INSERT INTO assistant_threads (id,story_id,title,model,plan_mode,edit_mode)
   SELECT $1,s.id,$2,$5,$6,$7 FROM stories s WHERE s.id=$3 AND s.owner_id=$4
-  RETURNING id,story_id,title,revision,archived_at,model,plan_mode,edit_mode,0,created_at,updated_at`, id, title, storyID, owner, in.Model, in.PlanMode, in.EditMode)
+  RETURNING id,story_id,title,revision,archived_at,model,plan_mode,edit_mode,summary,summary_through,0,created_at,updated_at`, id, title, storyID, owner, in.Model, in.PlanMode, in.EditMode)
 	x, err := scanAssistantThread(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AssistantThread{}, ErrNotFound
@@ -339,7 +342,7 @@ func (s *Store) UpdateAssistantThread(ctx context.Context, storyID, threadID, ow
   revision=t.revision+1,updated_at=now()
   FROM stories s
   WHERE t.id=$3 AND t.story_id=$4 AND t.story_id=s.id AND s.owner_id=$5 AND t.revision=$6
-  RETURNING t.id,t.story_id,t.title,t.revision,t.archived_at,t.model,t.plan_mode,t.edit_mode,
+  RETURNING t.id,t.story_id,t.title,t.revision,t.archived_at,t.model,t.plan_mode,t.edit_mode,t.summary,t.summary_through,
     (SELECT count(*) FROM assistant_messages m WHERE m.thread_id=t.id),t.created_at,t.updated_at`, title, in.Archived, threadID, storyID, owner, revision, in.Model, in.PlanMode, in.EditMode)
 	x, err := scanAssistantThread(row)
 	if errors.Is(err, pgx.ErrNoRows) {

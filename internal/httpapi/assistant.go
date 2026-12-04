@@ -47,6 +47,10 @@ func (s *Server) assistantThreads(w http.ResponseWriter, r *http.Request, uid, s
 		s.assistantCheckpointRewind(w, r, uid, storyID, threadID, p[4])
 		return
 	}
+	if len(p) == 4 && p[3] == "summary" {
+		s.assistantThreadSummary(w, r, uid, storyID, threadID)
+		return
+	}
 	if len(p) == 4 && p[3] == "truncate" {
 		s.assistantThreadTruncate(w, r, uid, storyID, threadID)
 		return
@@ -207,5 +211,18 @@ func (s *Server) assistantThreadTruncate(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	x, err := s.store.TruncateAssistantThread(r.Context(), storyID, threadID, uid, in)
+	respond(w, x, err)
+}
+
+func (s *Server) assistantThreadSummary(w http.ResponseWriter, r *http.Request, uid, storyID, threadID string) {
+	if r.Method != http.MethodPut {
+		method(w)
+		return
+	}
+	var in store.AssistantThreadSummary
+	if !decode(w, r, &in) {
+		return
+	}
+	x, err := s.store.SetAssistantThreadSummary(r.Context(), storyID, threadID, uid, in)
 	respond(w, x, err)
 }
