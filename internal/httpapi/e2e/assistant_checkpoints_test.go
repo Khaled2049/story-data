@@ -79,17 +79,19 @@ func TestAssistantThreadSummary(t *testing.T) {
 	for _, key := range []string{"u1", "a1", "u2", "a2"} {
 		post(key)
 	}
+	generation := 0
 	summary := func(text string, through int) response {
-		return call(t, http.MethodPut, tb+"/summary", alice, map[string]any{"summary": text, "throughSequence": through})
+		return call(t, http.MethodPut, tb+"/summary", alice, map[string]any{"summary": text, "throughSequence": through, "historyGeneration": generation})
 	}
 	summary("", 2).expect(http.StatusUnprocessableEntity)
+	call(t, http.MethodPut, tb+"/summary", alice, map[string]any{"summary": "No generation.", "throughSequence": 2}).expect(http.StatusUnprocessableEntity)
 	summary("Too far.", 5).expect(http.StatusConflict)
 	set := summary("Mina wants the lamp lit.", 2).expect(http.StatusOK).json()
 	if set["summary"] != "Mina wants the lamp lit." || set["summaryThrough"].(float64) != 2 || set["revision"] != thread["revision"] {
 		t.Fatalf("summary = %v", set)
 	}
 	summary("Older.", 1).expect(http.StatusConflict)
-	call(t, http.MethodPut, tb+"/summary", bob, map[string]any{"summary": "x", "throughSequence": 2}).expect(http.StatusNotFound)
+	call(t, http.MethodPut, tb+"/summary", bob, map[string]any{"summary": "x", "throughSequence": 2, "historyGeneration": 0}).expect(http.StatusNotFound)
 
 	// Truncating below the summary drops it and reuses the sequence numbers.
 	summary("Through a2.", 4).expect(http.StatusOK)
@@ -97,7 +99,17 @@ func TestAssistantThreadSummary(t *testing.T) {
 	if cut["summary"] != nil || cut["summaryThrough"] != nil {
 		t.Fatalf("summary survived truncate: %v", cut)
 	}
+	if cut["historyGeneration"].(float64) != 1 {
+		t.Fatalf("historyGeneration after truncate = %v, want 1", cut["historyGeneration"])
+	}
 	if seq := post("u3")["sequence"].(float64); seq != 3 {
 		t.Fatalf("sequence after truncate = %v, want 3", seq)
 	}
+	post("a3")
+
+	// A summary of the deleted u2/a2, read before the truncate, lands now:
+	// the replacements reuse sequences 3 and 4, but the generation moved.
+	summary("Of the deleted branch.", 4).expect(http.StatusConflict)
+	generation = 1
+	summary("Of u3 and a3.", 4).expect(http.StatusOK)
 }

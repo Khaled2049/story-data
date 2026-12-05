@@ -242,7 +242,10 @@ func (s *Store) TruncateAssistantThread(ctx context.Context, storyID, threadID, 
 	}
 	// Sequences stay contiguous, which the agents' history window relies on;
 	// a summary covering a deleted message is dropped with it.
+	// The generation moves so a /compact that read the deleted messages
+	// cannot save its summary over the replacements that reuse their numbers.
 	if _, err := tx.Exec(ctx, `UPDATE assistant_threads SET revision=revision+1,updated_at=now(),next_message_sequence=$2,
+  history_generation=history_generation+1,
   summary=CASE WHEN summary_through>=$2 THEN NULL ELSE summary END,
   summary_through=CASE WHEN summary_through>=$2 THEN NULL ELSE summary_through END
   WHERE id=$1`, threadID, from); err != nil {
@@ -261,20 +264,24 @@ const MaxAssistantSummaryChars = 8000
 type AssistantThreadSummary struct {
 	Summary         string `json:"summary"`
 	ThroughSequence int64  `json:"throughSequence"`
+	// HistoryGeneration is the thread's, as read with the summarised messages.
+	HistoryGeneration *int64 `json:"historyGeneration"`
 }
 
 // SetAssistantThreadSummary stores a /compact result. It leaves the revision
 // alone, since the browser's own thread patches are guarded by it, and refuses
-// to move the summary backwards or past the last message.
+// to move the summary backwards or past the last message, or to save one whose
+// messages were read before a truncation.
 func (s *Store) SetAssistantThreadSummary(ctx context.Context, storyID, threadID, owner string, in AssistantThreadSummary) (AssistantThread, error) {
 	in.Summary = strings.TrimSpace(in.Summary)
-	if in.Summary == "" || utf8.RuneCountInString(in.Summary) > MaxAssistantSummaryChars || in.ThroughSequence <= 0 {
+	if in.Summary == "" || utf8.RuneCountInString(in.Summary) > MaxAssistantSummaryChars || in.ThroughSequence <= 0 || in.HistoryGeneration == nil {
 		return AssistantThread{}, ErrValidation
 	}
 	tag, err := s.db.Exec(ctx, `UPDATE assistant_threads t SET summary=$1,summary_through=$2
   FROM stories s WHERE s.id=t.story_id AND t.id=$3 AND t.story_id=$4 AND s.owner_id=$5
-  AND $2 < t.next_message_sequence AND (t.summary_through IS NULL OR $2 >= t.summary_through)`,
-		in.Summary, in.ThroughSequence, threadID, storyID, owner)
+  AND $2 < t.next_message_sequence AND (t.summary_through IS NULL OR $2 >= t.summary_through)
+  AND t.history_generation=$6`,
+		in.Summary, in.ThroughSequence, threadID, storyID, owner, *in.HistoryGeneration)
 	if err != nil {
 		return AssistantThread{}, err
 	}

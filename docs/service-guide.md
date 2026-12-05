@@ -131,6 +131,7 @@ Migration groups correspond to product domains:
 | `000052` | Assistant checkpoints (`assistant_checkpoints`) |
 | `000053` | An assistant thread's `edit_mode` |
 | `000054` | An assistant thread's `/compact` summary (`summary`, `summary_through`) |
+| `000055` | An assistant thread's `history_generation`, bumped by each truncation |
 
 **Plot events and chapters.** An event's `chapterId` is a chapter of the same
 story or null (unassigned); the store checks this before writing. Deleting a
@@ -863,7 +864,7 @@ thread.
 ## Assistant thread summary
 
 `PUT /v1/stories/{id}/assistant-threads/{threadId}/summary
-{summary, throughSequence}` stores what the assistant's `/compact` folded the
+{summary, throughSequence, historyGeneration}` stores what the assistant's `/compact` folded the
 conversation into, up to that message sequence. taleTribe-agents calls it with
 the service token (it is on the service allowlist). It does not bump the
 thread revision, refuses a summary over 8,000 characters, and answers 409 if
@@ -871,6 +872,14 @@ thread revision, refuses a summary over 8,000 characters, and answers 409 if
 thread clears a summary that covered a deleted message, and resets
 `next_message_sequence` so sequences stay contiguous: the agents' history
 window is computed from `messageCount`.
+
+Because a truncation reuses sequence numbers, a sequence alone cannot say
+which messages a summary covers. Truncating also increments the thread's
+`historyGeneration`, and the summary PUT must send back the generation the
+caller read with the messages it summarised; any other answers 409. Without
+it, a `/compact` still waiting on its model call when another tab truncates
+and posts replacements would save a summary of the deleted branch and hide
+the new messages from replay.
 
 ## Writer agreement
 
