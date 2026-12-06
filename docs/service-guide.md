@@ -855,11 +855,16 @@ The server checks the shape only and never interprets `before`. A repeated
 approval returns the first record (200, not 201). `GET …/checkpoints` lists a
 thread's checkpoints oldest first. Rewinding happens in the browser, which
 re-reads each record and restores it only if it is still at `afterRevision`;
-`POST …/checkpoints/{checkpointId}/rewind` then records the per-item results
-once (a second call is 409). `POST …/assistant-threads/{threadId}/truncate`
-with `fromMessageKey` deletes that message, every later one and their
-checkpoints in one transaction. All of it is owner-only and cascades with the
-thread.
+`POST …/checkpoints/{checkpointId}/rewind` then records the per-item results,
+which replace any earlier ones. A call with no `failed` result settles the
+checkpoint (`rewoundAt`), and a call after that is 409. A `failed` result
+leaves it open, so the browser can retry that item and send every item's
+status again. `POST …/assistant-threads/{threadId}/truncate` with
+`fromMessageKey` deletes that message, every later one and their checkpoints
+in one transaction. It answers 409 while any of those checkpoints is still
+open, on any reply branch, since deleting it would leave its change in the
+story with nothing left to undo it. All of it is owner-only and cascades with
+the thread.
 
 ## Assistant thread summary
 

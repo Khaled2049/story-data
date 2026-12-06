@@ -29,9 +29,9 @@ func TestAssistantCheckpointsAndTruncate(t *testing.T) {
 	if again := call(t, http.MethodPost, tb+"/checkpoints", alice, body).expect(http.StatusOK).json(); again["id"] != first["id"] {
 		t.Fatalf("replay = %v", again)
 	}
-	call(t, http.MethodPost, tb+"/checkpoints", alice, map[string]any{"messageKey": "a2", "approvalId": "approval-2",
+	second := call(t, http.MethodPost, tb+"/checkpoints", alice, map[string]any{"messageKey": "a2", "approvalId": "approval-2",
 		"items": []any{map[string]any{"kind": "character", "op": "create", "entityId": "c2", "label": "Tobias", "afterRevision": 1}}}).
-		expect(http.StatusCreated)
+		expect(http.StatusCreated).json()
 	for _, bad := range []map[string]any{
 		{"kind": "story", "op": "update", "entityId": "x", "label": "x", "before": map[string]any{}, "afterRevision": 1},
 		{"kind": "place", "op": "update", "entityId": "x", "label": "x", "afterRevision": 1},
@@ -50,6 +50,20 @@ func TestAssistantCheckpointsAndTruncate(t *testing.T) {
 		t.Fatalf("rewound = %v", done)
 	}
 	call(t, http.MethodPost, rewind, alice, results).expect(http.StatusConflict)
+
+	// a2's change is still in the story, so its turn cannot be cut yet.
+	call(t, http.MethodPost, tb+"/truncate", alice, map[string]any{"fromMessageKey": "u2"}).expect(http.StatusConflict)
+
+	// A failed item leaves the checkpoint open for a retry, which settles it.
+	rewind2 := tb + "/checkpoints/" + second["id"].(string) + "/rewind"
+	failed := call(t, http.MethodPost, rewind2, alice, map[string]any{"results": []any{map[string]any{"index": 0, "status": "failed"}}}).
+		expect(http.StatusOK).json()
+	if failed["rewoundAt"] != nil {
+		t.Fatalf("failed rewind settled the checkpoint: %v", failed)
+	}
+	call(t, http.MethodPost, tb+"/truncate", alice, map[string]any{"fromMessageKey": "u2"}).expect(http.StatusConflict)
+	call(t, http.MethodPost, rewind2, alice, map[string]any{"results": []any{map[string]any{"index": 0, "status": "restored"}}}).
+		expect(http.StatusOK)
 
 	// Cutting back to u2 removes it, a2 and a2's checkpoint; a1's stays.
 	call(t, http.MethodPost, tb+"/truncate", alice, map[string]any{"fromMessageKey": "u2"}).expect(http.StatusOK)

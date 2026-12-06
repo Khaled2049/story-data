@@ -175,8 +175,11 @@ func (s *Store) ListAssistantCheckpoints(ctx context.Context, storyID, threadID,
 	return out, rows.Err()
 }
 
-// RewindAssistantCheckpoint records what a rewind restored. Once only: a
-// second rewind of the same turn would undo the writer's later work.
+// RewindAssistantCheckpoint records what a rewind did, item by item. Results
+// replace any earlier ones, so the browser sends every item's status. Once
+// settled it is final: a second rewind of the same turn would undo the
+// writer's later work. A checkpoint with a failed item stays open, so the
+// failed item can be retried and truncation keeps it.
 func (s *Store) RewindAssistantCheckpoint(ctx context.Context, storyID, threadID, checkpointID, owner string, in AssistantCheckpointRewind) (AssistantCheckpoint, error) {
 	if len(in.Results) == 0 || len(in.Results) > assistantCheckpointItemLimit {
 		return AssistantCheckpoint{}, ErrValidation
@@ -186,11 +189,18 @@ func (s *Store) RewindAssistantCheckpoint(ctx context.Context, storyID, threadID
 			return AssistantCheckpoint{}, ErrValidation
 		}
 	}
+	settled := true
+	for _, r := range in.Results {
+		if r.Status == "failed" {
+			settled = false
+		}
+	}
 	results, _ := json.Marshal(in.Results)
-	tag, err := s.db.Exec(ctx, `UPDATE assistant_checkpoints c SET rewound_at=now(),rewind_results=$1
+	tag, err := s.db.Exec(ctx, `UPDATE assistant_checkpoints c
+  SET rewound_at=CASE WHEN $6 THEN now() END,rewind_results=$1
   FROM assistant_threads t JOIN stories s ON s.id=t.story_id
   WHERE c.id=$2 AND c.thread_id=$3 AND t.id=c.thread_id AND t.story_id=$4 AND s.owner_id=$5 AND c.rewound_at IS NULL`,
-		results, checkpointID, threadID, storyID, owner)
+		results, checkpointID, threadID, storyID, owner, settled)
 	if err != nil {
 		return AssistantCheckpoint{}, err
 	}
@@ -206,7 +216,10 @@ func (s *Store) RewindAssistantCheckpoint(ctx context.Context, storyID, threadID
 }
 
 // TruncateAssistantThread deletes the message with this key and every later
-// one, with their checkpoints, so the writer can retry from that point.
+// one, with their checkpoints, so the writer can retry from that point. It
+// refuses while any of those checkpoints is not yet rewound, on any reply
+// branch: deleting it would leave its change in the story with no record left
+// to undo it.
 func (s *Store) TruncateAssistantThread(ctx context.Context, storyID, threadID, owner string, in AssistantThreadTruncate) (AssistantThread, error) {
 	if !validCheckpointKey(in.FromMessageKey) {
 		return AssistantThread{}, ErrValidation
@@ -232,6 +245,14 @@ func (s *Store) TruncateAssistantThread(ctx context.Context, storyID, threadID, 
 	}
 	if err != nil {
 		return AssistantThread{}, err
+	}
+	var open bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM assistant_checkpoints WHERE thread_id=$1 AND rewound_at IS NULL AND message_key IN
+  (SELECT idempotency_key FROM assistant_messages WHERE thread_id=$1 AND sequence>=$2))`, threadID, from).Scan(&open); err != nil {
+		return AssistantThread{}, err
+	}
+	if open {
+		return AssistantThread{}, ErrConflict
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM assistant_checkpoints WHERE thread_id=$1 AND message_key IN
   (SELECT idempotency_key FROM assistant_messages WHERE thread_id=$1 AND sequence>=$2)`, threadID, from); err != nil {
