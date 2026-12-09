@@ -833,10 +833,11 @@ first save or the latest revision after that. Each entry has a UUID, a
 `section` (`rules`, `world`, `timeline`, `style`, `notes`), 1–500 characters
 of `text` and an `origin` (`writer`, or `assistant` for an accepted
 suggestion); at most 50 entries and 6,000 characters in all. An existing
-entry's origin cannot change. The server assigns each entry a `revision`: 1
-when new, bumped when its text or section changes. The assistant binds a
-proposed update to that revision, so the browser can refuse a stale one
-without the whole document's revision. Memory is owner-only, `no-store`, and
+entry's origin cannot change. The server assigns each entry a `revision`: the
+document revision of the save that added it or last changed its text or
+section. That never repeats for an ID, even one deleted and added again. The
+assistant binds a proposed update to it, so the browser can refuse a stale
+one without the whole document's revision. Memory is owner-only, `no-store`, and
 cascades on story deletion; it is not in any public or reader API and recs
 never reads it. Agents may `GET` it with a service credential; nothing but the
 writer's own token writes it.

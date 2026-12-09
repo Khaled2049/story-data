@@ -36,14 +36,15 @@ func TestStoryMemory(t *testing.T) {
 	}
 	call(t, "PUT", path, alice, first, ifMatch(0)).expect(http.StatusConflict)
 
-	// An unchanged entry keeps its revision; an edited one moves; a new one starts at 1.
+	// An unchanged entry keeps its revision; a new or edited one takes the
+	// document revision of the save.
 	second := map[string]any{"entries": []any{
 		memoryEntry(a, "rules", "Mara never swears.", "writer"),
 		memoryEntry(b, "world", "The river runs north.", "assistant"),
 	}}
 	saved = call(t, "PUT", path, alice, second, ifMatch(1)).expect(http.StatusOK).json()
 	entries := saved["entries"].([]any)
-	if entries[0].(map[string]any)["revision"] != float64(1) || entries[1].(map[string]any)["revision"] != float64(1) {
+	if entries[0].(map[string]any)["revision"] != float64(1) || entries[1].(map[string]any)["revision"] != float64(2) {
 		t.Fatalf("unexpected entry revisions: %v", entries)
 	}
 	third := map[string]any{"entries": []any{
@@ -51,7 +52,7 @@ func TestStoryMemory(t *testing.T) {
 		memoryEntry(b, "world", "The river runs north.", "assistant"),
 	}}
 	saved = call(t, "PUT", path, alice, third, ifMatch(2)).expect(http.StatusOK).json()
-	if saved["entries"].([]any)[0].(map[string]any)["revision"] != float64(2) {
+	if saved["entries"].([]any)[0].(map[string]any)["revision"] != float64(3) {
 		t.Fatalf("a section change must bump the entry: %v", saved)
 	}
 
@@ -88,5 +89,13 @@ func TestStoryMemory(t *testing.T) {
 	cleared := call(t, "PUT", path, alice, map[string]any{"entries": []any{}}, ifMatch(3)).expect(http.StatusOK).json()
 	if cleared["revision"] != float64(4) || len(cleared["entries"].([]any)) != 0 {
 		t.Fatalf("clearing memory failed: %v", cleared)
+	}
+
+	// An ID deleted and saved again must not repeat an earlier (id, revision)
+	// pair, or a proposal bound to the old entry would pass its staleness check.
+	readded := call(t, "PUT", path, alice, map[string]any{"entries": []any{memoryEntry(b, "world", "Different text.", "writer")}}, ifMatch(4)).
+		expect(http.StatusOK).json()
+	if got := readded["entries"].([]any)[0].(map[string]any)["revision"]; got != float64(5) {
+		t.Fatalf("re-added entry revision = %v, want 5", got)
 	}
 }

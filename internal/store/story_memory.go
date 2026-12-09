@@ -25,8 +25,9 @@ type StoryMemoryEntry struct {
 	Section string `json:"section"`
 	Text    string `json:"text"`
 	Origin  string `json:"origin"`
-	// Server-assigned; bumps when the entry's text or section changes, so an
-	// approved assistant proposal can tell its target moved.
+	// Server-assigned: the document revision of the save that last changed the
+	// entry's text or section, so an approved assistant proposal can tell its
+	// target moved. It never repeats for an ID, even one deleted and re-added.
 	Revision int64 `json:"revision"`
 }
 
@@ -67,9 +68,10 @@ func (s *Store) GetStoryMemory(ctx context.Context, storyID, owner string) (Stor
 	return x, err
 }
 
-// validStoryMemory normalizes the entries and assigns each one's revision from
-// the stored copy. Client-sent revisions are ignored.
-func validStoryMemory(in StoryMemoryInput, stored []StoryMemoryEntry) ([]StoryMemoryEntry, error) {
+// validStoryMemory normalizes the entries and assigns each one's revision:
+// the stored one if unchanged, otherwise next, the revision this save gives
+// the document. Client-sent revisions are ignored.
+func validStoryMemory(in StoryMemoryInput, stored []StoryMemoryEntry, next int64) ([]StoryMemoryEntry, error) {
 	if in.Entries == nil || len(in.Entries) > storyMemoryEntryLimit {
 		return nil, sentinelErrf(ErrValidation, "memory must be a list of at most %d entries", storyMemoryEntryLimit)
 	}
@@ -102,13 +104,13 @@ func validStoryMemory(in StoryMemoryInput, stored []StoryMemoryEntry) ([]StoryMe
 			}
 			entry.Revision = previous.Revision
 			if entry.Text != previous.Text || entry.Section != previous.Section {
-				entry.Revision++
+				entry.Revision = next
 			}
 		} else {
 			if entry.Origin != "writer" && entry.Origin != "assistant" {
 				return nil, sentinelErrf(ErrValidation, "invalid memory entry origin")
 			}
-			entry.Revision = 1
+			entry.Revision = next
 		}
 		out = append(out, entry)
 	}
@@ -142,7 +144,7 @@ func (s *Store) PutStoryMemory(ctx context.Context, storyID, owner string, revis
 	if before.Revision != revision {
 		return StoryMemory{}, ErrConflict
 	}
-	entries, err := validStoryMemory(in, before.Entries)
+	entries, err := validStoryMemory(in, before.Entries, before.Revision+1)
 	if err != nil {
 		return StoryMemory{}, err
 	}
