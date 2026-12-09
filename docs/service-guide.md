@@ -125,6 +125,13 @@ Migration groups correspond to product domains:
 | `000040` | Plot event dependencies are `requires` only, with `out_of_order_ok` |
 | `000041`–`000042` | Plot events lose `tension_level`, `time_constraint` and dependencies (`plot_event_dependencies`) |
 | `000043`–`000047` | Story voice profiles, note history, passive learning and its rate state (`000046` added a chapter-save job queue; `000047` drops it and adds the learning claim) |
+| `000049` | An assistant thread's chosen `model` |
+| `000050` | Story memory (`story_memory`) |
+| `000051` | An assistant thread's `plan_mode` |
+| `000052` | Assistant checkpoints (`assistant_checkpoints`) |
+| `000053` | An assistant thread's `edit_mode` |
+| `000054` | An assistant thread's `/compact` summary (`summary`, `summary_through`) |
+| `000055` | An assistant thread's `history_generation`, bumped by each truncation |
 
 **Plot events and chapters.** An event's `chapterId` is a chapter of the same
 story or null (unassigned); the store checks this before writing. Deleting a
@@ -817,6 +824,72 @@ after a successful claim, and the pass runs only with that claim, so concurrent
 saves cannot each spend quota. There is no chapter-save job queue: the editor
 starts learning, throttled per story. Malformed, weak or stale proposals leave
 the profile unchanged.
+
+## Private story memory
+
+`GET /v1/stories/{id}/memory` returns the owner's story memory, or an empty
+list at revision 0. `PUT` replaces the whole list with `If-Match: 0` for the
+first save or the latest revision after that. Each entry has a UUID, a
+`section` (`rules`, `world`, `timeline`, `style`, `notes`), 1–500 characters
+of `text` and an `origin` (`writer`, or `assistant` for an accepted
+suggestion); at most 50 entries and 6,000 characters in all. An existing
+entry's origin cannot change. The server assigns each entry a `revision`: the
+document revision of the save that added it or last changed its text or
+section. That never repeats for an ID, even one deleted and added again. The
+assistant binds a proposed update to it, so the browser can refuse a stale
+one without the whole document's revision. Memory is owner-only, `no-store`, and
+cascades on story deletion; it is not in any public or reader API and recs
+never reads it. Agents may `GET` it with a service credential; nothing but the
+writer's own token writes it.
+
+## Assistant checkpoints
+
+A checkpoint records what one approved assistant change wrote, so the writer
+can rewind it. The browser posts it after applying the change:
+`POST /v1/stories/{id}/assistant-threads/{threadId}/checkpoints` with the
+assistant message's idempotency key (`messageKey`), the `approvalId` and 1–10
+`items`. Each item names a `kind` (`chapter`, `character`, `place`, `plot`,
+`event`, `memory`), `op` (`create` with `before: null`, or `update` with the
+whole prior record as an object), `entityId`, `plotLineId` for events, a
+`label` and the `afterRevision` the write produced; at most 512 KiB of items.
+The server checks the shape only and never interprets `before`. A repeated
+approval returns the first record (200, not 201). The message must be
+stored: a `messageKey` naming no message of the thread, such as one a
+truncate already removed, is 404. Creating a checkpoint and truncating take
+the same thread lock, so neither can slip in between the other's steps. `GET …/checkpoints` lists a
+thread's checkpoints oldest first. Rewinding happens in the browser, which
+re-reads each record and restores it only if it is still at `afterRevision`;
+`POST …/checkpoints/{checkpointId}/rewind` then records the per-item results,
+which replace any earlier ones. It needs exactly one result for each item
+index, or it is 422. A call with no `failed` result settles the
+checkpoint (`rewoundAt`), and a call after that is 409. A `failed` result
+leaves it open, so the browser can retry that item and send every item's
+status again. `POST …/assistant-threads/{threadId}/truncate` with
+`fromMessageKey` deletes that message, every later one and their checkpoints
+in one transaction. It answers 409 while any of those checkpoints is still
+open, on any reply branch, since deleting it would leave its change in the
+story with nothing left to undo it. All of it is owner-only and cascades with
+the thread.
+
+## Assistant thread summary
+
+`PUT /v1/stories/{id}/assistant-threads/{threadId}/summary
+{summary, throughSequence, historyGeneration}` stores what the assistant's `/compact` folded the
+conversation into, up to that message sequence. taleTribe-agents calls it with
+the service token (it is on the service allowlist). It does not bump the
+thread revision, refuses a summary over 8,000 characters, and answers 409 if
+`throughSequence` moves backwards or past the last message. Truncating a
+thread clears a summary that covered a deleted message, and resets
+`next_message_sequence` so sequences stay contiguous: the agents' history
+window is computed from `messageCount`.
+
+Because a truncation reuses sequence numbers, a sequence alone cannot say
+which messages a summary covers. Truncating also increments the thread's
+`historyGeneration`, and the summary PUT must send back the generation the
+caller read with the messages it summarised; any other answers 409. Without
+it, a `/compact` still waiting on its model call when another tab truncates
+and posts replacements would save a summary of the deleted branch and hide
+the new messages from replay.
 
 ## Writer agreement
 
