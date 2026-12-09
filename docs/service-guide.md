@@ -853,11 +853,15 @@ assistant message's idempotency key (`messageKey`), the `approvalId` and 1–10
 whole prior record as an object), `entityId`, `plotLineId` for events, a
 `label` and the `afterRevision` the write produced; at most 512 KiB of items.
 The server checks the shape only and never interprets `before`. A repeated
-approval returns the first record (200, not 201). `GET …/checkpoints` lists a
+approval returns the first record (200, not 201). The message must be
+stored: a `messageKey` naming no message of the thread, such as one a
+truncate already removed, is 404. Creating a checkpoint and truncating take
+the same thread lock, so neither can slip in between the other's steps. `GET …/checkpoints` lists a
 thread's checkpoints oldest first. Rewinding happens in the browser, which
 re-reads each record and restores it only if it is still at `afterRevision`;
 `POST …/checkpoints/{checkpointId}/rewind` then records the per-item results,
-which replace any earlier ones. A call with no `failed` result settles the
+which replace any earlier ones. It needs exactly one result for each item
+index, or it is 422. A call with no `failed` result settles the
 checkpoint (`rewoundAt`), and a call after that is 409. A `failed` result
 leaves it open, so the browser can retry that item and send every item's
 status again. `POST …/assistant-threads/{threadId}/truncate` with

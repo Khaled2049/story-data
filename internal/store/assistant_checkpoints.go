@@ -68,7 +68,7 @@ type AssistantThreadTruncate struct {
 var assistantRewindStatuses = map[string]bool{"restored": true, "conflict": true, "failed": true, "gone": true}
 
 func validCheckpointKey(x string) bool {
-	return x != "" && len(x) <= assistantCheckpointKeyChars
+	return x != "" && utf8.RuneCountInString(x) <= assistantCheckpointKeyChars
 }
 
 func validAssistantCheckpoint(in AssistantCheckpointInput) ([]byte, bool) {
@@ -81,8 +81,8 @@ func validAssistantCheckpoint(in AssistantCheckpointInput) ([]byte, bool) {
 	for _, item := range in.Items {
 		isNull := len(item.Before) == 0 || string(item.Before) == "null"
 		if !assistantCheckpointKinds[item.Kind] || item.AfterRevision < 1 ||
-			item.EntityID == "" || len(item.EntityID) > 128 || len(item.PlotLineID) > 128 ||
-			strings.TrimSpace(item.Label) == "" || len(item.Label) > 200 {
+			item.EntityID == "" || utf8.RuneCountInString(item.EntityID) > 128 || utf8.RuneCountInString(item.PlotLineID) > 128 ||
+			strings.TrimSpace(item.Label) == "" || utf8.RuneCountInString(item.Label) > 200 {
 			return nil, false
 		}
 		// A create had no prior record; an update must carry it as an object.
@@ -132,26 +132,48 @@ func scanAssistantCheckpoint(row pgx.Row) (AssistantCheckpoint, error) {
 }
 
 // CreateAssistantCheckpoint is idempotent per approval: a retried record
-// returns the first one instead of storing the turn twice.
+// returns the first one instead of storing the turn twice. It shares the
+// thread lock truncation takes, and the message must still exist, so a
+// checkpoint can neither be deleted by a truncate it raced nor outlive one
+// that already removed its message.
 func (s *Store) CreateAssistantCheckpoint(ctx context.Context, storyID, threadID, owner string, in AssistantCheckpointInput) (AssistantCheckpoint, bool, error) {
 	items, ok := validAssistantCheckpoint(in)
 	if !ok {
 		return AssistantCheckpoint{}, false, ErrValidation
 	}
-	id := uuid.New()
-	tag, err := s.db.Exec(ctx, `INSERT INTO assistant_checkpoints (id,thread_id,message_key,approval_id,items)
-  SELECT $1,t.id,$2,$3,$4 FROM assistant_threads t JOIN stories s ON s.id=t.story_id
-  WHERE t.id=$5 AND t.story_id=$6 AND s.owner_id=$7
-  ON CONFLICT (thread_id,approval_id) DO NOTHING`, id, in.MessageKey, in.ApprovalID, items, threadID, storyID, owner)
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return AssistantCheckpoint{}, false, err
 	}
-	x, err := scanAssistantCheckpoint(s.db.QueryRow(ctx, assistantCheckpointSelect+`
-  WHERE c.thread_id=$1 AND c.approval_id=$2 AND t.story_id=$3 AND s.owner_id=$4`, threadID, in.ApprovalID, storyID, owner))
+	defer tx.Rollback(ctx)
+	var locked uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT t.id FROM assistant_threads t JOIN stories s ON s.id=t.story_id
+  WHERE t.id=$1 AND t.story_id=$2 AND s.owner_id=$3 FOR SHARE OF t`, threadID, storyID, owner).Scan(&locked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AssistantCheckpoint{}, false, ErrNotFound
 	}
-	return x, tag.RowsAffected() == 1, err
+	if err != nil {
+		return AssistantCheckpoint{}, false, err
+	}
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM assistant_messages WHERE thread_id=$1 AND idempotency_key=$2)`,
+		threadID, in.MessageKey).Scan(&exists); err != nil {
+		return AssistantCheckpoint{}, false, err
+	}
+	if !exists {
+		return AssistantCheckpoint{}, false, ErrNotFound
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO assistant_checkpoints (id,thread_id,message_key,approval_id,items)
+  VALUES ($1,$2,$3,$4,$5) ON CONFLICT (thread_id,approval_id) DO NOTHING`, uuid.New(), threadID, in.MessageKey, in.ApprovalID, items)
+	if err != nil {
+		return AssistantCheckpoint{}, false, err
+	}
+	x, err := scanAssistantCheckpoint(tx.QueryRow(ctx, assistantCheckpointSelect+`
+  WHERE c.thread_id=$1 AND c.approval_id=$2`, threadID, in.ApprovalID))
+	if err != nil {
+		return AssistantCheckpoint{}, false, err
+	}
+	return x, tag.RowsAffected() == 1, tx.Commit(ctx)
 }
 
 func (s *Store) ListAssistantCheckpoints(ctx context.Context, storyID, threadID, owner string) ([]AssistantCheckpoint, error) {
@@ -185,34 +207,54 @@ func (s *Store) RewindAssistantCheckpoint(ctx context.Context, storyID, threadID
 		return AssistantCheckpoint{}, ErrValidation
 	}
 	for _, r := range in.Results {
-		if r.Index < 0 || r.Index >= assistantCheckpointItemLimit || !assistantRewindStatuses[r.Status] {
+		if !assistantRewindStatuses[r.Status] {
 			return AssistantCheckpoint{}, ErrValidation
 		}
 	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return AssistantCheckpoint{}, err
+	}
+	defer tx.Rollback(ctx)
+	x, err := scanAssistantCheckpoint(tx.QueryRow(ctx, assistantCheckpointSelect+`
+  WHERE c.id=$1 AND c.thread_id=$2 AND t.story_id=$3 AND s.owner_id=$4 FOR UPDATE OF c`, checkpointID, threadID, storyID, owner))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return AssistantCheckpoint{}, ErrNotFound
+	}
+	if err != nil {
+		return AssistantCheckpoint{}, err
+	}
+	if x.RewoundAt != nil {
+		return x, ErrConflict
+	}
+	// Exactly one result per item, so no item is settled without a status.
+	if len(in.Results) != len(x.Items) {
+		return AssistantCheckpoint{}, ErrValidation
+	}
+	seen := make([]bool, len(x.Items))
 	settled := true
 	for _, r := range in.Results {
+		if r.Index < 0 || r.Index >= len(x.Items) || seen[r.Index] {
+			return AssistantCheckpoint{}, ErrValidation
+		}
+		seen[r.Index] = true
 		if r.Status == "failed" {
 			settled = false
 		}
 	}
-	results, _ := json.Marshal(in.Results)
-	tag, err := s.db.Exec(ctx, `UPDATE assistant_checkpoints c
-  SET rewound_at=CASE WHEN $6 THEN now() END,rewind_results=$1
-  FROM assistant_threads t JOIN stories s ON s.id=t.story_id
-  WHERE c.id=$2 AND c.thread_id=$3 AND t.id=c.thread_id AND t.story_id=$4 AND s.owner_id=$5 AND c.rewound_at IS NULL`,
-		results, checkpointID, threadID, storyID, owner, settled)
+	results, err := json.Marshal(in.Results)
 	if err != nil {
 		return AssistantCheckpoint{}, err
 	}
-	x, err := scanAssistantCheckpoint(s.db.QueryRow(ctx, assistantCheckpointSelect+`
-  WHERE c.id=$1 AND c.thread_id=$2 AND t.story_id=$3 AND s.owner_id=$4`, checkpointID, threadID, storyID, owner))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return AssistantCheckpoint{}, ErrNotFound
+	x, err = scanAssistantCheckpoint(tx.QueryRow(ctx, `UPDATE assistant_checkpoints c
+  SET rewound_at=CASE WHEN $2 THEN now() END,rewind_results=$1
+  WHERE c.id=$3
+  RETURNING c.id,c.thread_id,c.message_key,c.approval_id,c.items,c.created_at,c.rewound_at,c.rewind_results`,
+		results, settled, checkpointID))
+	if err != nil {
+		return AssistantCheckpoint{}, err
 	}
-	if err == nil && tag.RowsAffected() == 0 {
-		return x, ErrConflict
-	}
-	return x, err
+	return x, tx.Commit(ctx)
 }
 
 // TruncateAssistantThread deletes the message with this key and every later

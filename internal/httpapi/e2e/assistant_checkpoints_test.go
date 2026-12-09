@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -42,6 +43,34 @@ func TestAssistantCheckpointsAndTruncate(t *testing.T) {
 			expect(http.StatusUnprocessableEntity)
 	}
 	get(t, tb+"/checkpoints", bob).expect(http.StatusNotFound)
+	// A checkpoint must belong to a stored message, so one posted after a
+	// truncate removed its message is refused instead of left orphaned.
+	call(t, http.MethodPost, tb+"/checkpoints", alice, map[string]any{"messageKey": "gone", "approvalId": "orphan", "items": []any{item}}).
+		expect(http.StatusNotFound)
+
+	// Limits count characters, as the database does: 200 CJK characters fit.
+	cjk := strings.Repeat("章", 200)
+	pair := call(t, http.MethodPost, tb+"/checkpoints", alice, map[string]any{"messageKey": "a1", "approvalId": cjk, "items": []any{
+		map[string]any{"kind": "chapter", "op": "update", "entityId": "ch1", "label": cjk, "before": map[string]any{"html": "<p>x</p>"}, "afterRevision": 3},
+		map[string]any{"kind": "place", "op": "create", "entityId": "p1", "label": "Harbor", "afterRevision": 1},
+	}}).expect(http.StatusCreated).json()
+	call(t, http.MethodPost, tb+"/checkpoints", alice, map[string]any{"messageKey": "a1", "approvalId": "long", "items": []any{
+		map[string]any{"kind": "place", "op": "create", "entityId": "p1", "label": cjk + "章", "afterRevision": 1},
+	}}).expect(http.StatusUnprocessableEntity)
+
+	// A rewind needs exactly one result per item before it can settle.
+	pairRewind := tb + "/checkpoints/" + pair["id"].(string) + "/rewind"
+	for _, bad := range [][]any{
+		{map[string]any{"index": 0, "status": "restored"}},
+		{map[string]any{"index": 0, "status": "restored"}, map[string]any{"index": 0, "status": "restored"}},
+		{map[string]any{"index": 0, "status": "restored"}, map[string]any{"index": 7, "status": "restored"}},
+		{map[string]any{"index": 0, "status": "restored"}, map[string]any{"index": 1, "status": "restored"}, map[string]any{"index": 2, "status": "restored"}},
+	} {
+		call(t, http.MethodPost, pairRewind, alice, map[string]any{"results": bad}).expect(http.StatusUnprocessableEntity)
+	}
+	call(t, http.MethodPost, pairRewind, alice, map[string]any{"results": []any{
+		map[string]any{"index": 1, "status": "gone"}, map[string]any{"index": 0, "status": "restored"},
+	}}).expect(http.StatusOK)
 
 	rewind := tb + "/checkpoints/" + first["id"].(string) + "/rewind"
 	results := map[string]any{"results": []any{map[string]any{"index": 0, "status": "restored"}}}
