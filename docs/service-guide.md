@@ -132,8 +132,8 @@ Migration groups correspond to product domains:
 | `000053` | An assistant thread's `edit_mode` |
 | `000054` | An assistant thread's `/compact` summary (`summary`, `summary_through`) |
 | `000055` | An assistant thread's `history_generation`, bumped by each truncation |
-| `000056` | Paragraph comments: anchor columns on `story_comments` |
-| `000057` | Comment tombstones (`removed_at`, `removed_by`), `stories.paragraph_comments_open`, the `comment.remove` audit action |
+| `000061` | Paragraph comments: anchor columns on `story_comments` |
+| `000062` | Comment tombstones (`removed_at`, `removed_by`), `stories.paragraph_comments_open`, the `comment.remove` audit action |
 
 **Plot events and chapters.** An event's `chapterId` is a chapter of the same
 story or null (unassigned); the store checks this before writing. Deleting a
