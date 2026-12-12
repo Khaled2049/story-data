@@ -563,6 +563,58 @@ have today.
 - Handlers return consistent JSON errors; do not leak database or internal
   implementation details.
 
+### Story reviews
+
+`GET /v1/reviews?story={id}` and `?reviewer={uid}` return newest-first pages
+of ten reviews with `items` and an optional `nextCursor`. Combine the filters
+to load a reader’s own review. Pass the next cursor as `cursor`. All surfaces
+read the same record and require a published story. Spoilers are public text.
+Clients conceal the entire review, including headline and discussion, until
+the reader explicitly reveals it.
+
+Use POST on `/v1/reviews/story/{storyId}` to create one review per reader,
+and PUT with the current `If-Match` revision to edit. Story owners cannot
+review their own work. Send headline (1–140 characters), body (1–5000),
+optional progress (up to 80), tags (up to five distinct labels of 32
+characters each) and spoiler. Set `share` to true to add a guestbook
+reference or false to remove it. Omit it to leave sharing unchanged.
+Sharing checks posting permissions and quota in the same transaction.
+A failed share rolls back the save. Retry without sharing to publish just
+on the story and profile. Removing a guestbook entry leaves its review
+intact, and a later ordinary edit does not restore that entry.
+
+GET and POST `/v1/reviews/{reviewId}/replies` read and append to the single
+discussion. Replies contain a body of up to 1500 characters. DELETE a reply
+at `/v1/reviews/{reviewId}/replies/{replyId}` or the review itself at
+`/v1/reviews/{reviewId}` (with `If-Match`). Each writer controls their own
+content. The admin equivalents under `/v1/admin/reviews/` verify the admin
+claim and audit successful removals. Deleting the review cascades to the
+discussion, guestbook reference and pin. Reports use the support email
+with a story link and content IDs.
+
+### Guestbook discovery
+
+`GET /v1/me/wall` supports an optional `kind` filter before pagination.
+`filter=community` returns only self-posts explicitly opted in with
+`discovery.community=true`. Following and Community exclude blocked accounts
+in either direction. DELETE `/v1/guestbooks/{owner}/entries/{id}/community`
+withdraws a post without deleting it. PUT `/reaction` on an entry with
+`reaction` equal to inspiring, beautiful, encourage or an empty string to
+clear. Counts and the viewer's reaction are independent of votes.
+
+A recommendation requires a published story and a written reason. Self-posts
+also support writing, reading, milestone, behind, feedback, excerpt, club and
+list. The optional discovery object accepts a signature, stamp, chapterId
+and quote, clubId, or books (2–5 distinct published IDs). Chapter quotes
+must match released text and disappear on revision change. Resolve all
+references at read time. List selections never come from saved stories.
+
+GET `/v1/me/saved-stories` lists private saves. PUT or DELETE `/{storyId}`
+on that path changes only the authenticated user's shelf. Neither saves
+nor progress writes generate posts. The daily counters added in migration
+60 track next-chapter actions, report link clicks (not sent emails), and
+first notes among retained entries. They have no historical baseline.
+
 ### Guestbook feed and reply pages
 
 `GET /v1/me/wall` (`ListPersonalWall`) builds its page from up to three
@@ -573,6 +625,43 @@ before they are merged. Do not collapse them back into one scan filtered by
 entry, and with one it walks past every entry that is not the viewer's, which
 for an account with a quiet feed is the whole table. Cost scales with the
 viewer's follow count, not with the number of entries.
+
+Guestbook entries accept optional `storyId` and `spoiler` fields. A story must
+be published. Reads resolve `story` (id, title, author and optional cover)
+only while published. Spoilers are public and collapsed by the client.
+Authenticated owners list their posting blocks with
+`GET /v1/guestbooks/me/blocks` and use PUT or DELETE on that path followed by
+`/{userId}` to prevent or restore new entries and replies. A block does not
+hide existing public notes. Single-owner pages flag blocked viewers with
+`viewerBlocked`.
+
+Read personalization with `GET /v1/public/guestbooks/{owner}/settings`.
+Only that owner may PUT `/v1/guestbooks/{owner}/settings` with a welcome
+(up to 400 characters), feedback codes, optional published story ID and
+introduction (up to 240 characters). Feedback preferences do not grant posting
+access. PUT or DELETE `/pin` on a guestbook entry replaces or removes the
+owner's pin. Deleting the entry clears the reference. An unpublished feature
+and its introduction are omitted from public display.
+
+Entries default to `kind=note`. Pass `?kind=question`, `?kind=appreciation` or `?kind=review`
+to filter before pagination. The total counts all entries. A matching pin is
+returned separately as `pinned` on page one. Display it once, suppressing its
+chronological copy, and honor the spoiler flag.
+
+The last-chapter invitation checks `GET /v1/guestbooks/{owner}/access`
+with the signed-in viewer. The write checks that same policy again. Reader
+notes send a UUID `readerRequestId` on creation. Retrying an identical note
+with that ID returns the original entry without charging quota twice.
+Only the guestbook owner can PUT or DELETE `/thanks` on another reader's
+entry. This sets the public `thanked` flag without adding a reply.
+
+`GET /v1/me/story-follows` returns the viewer's followed public stories
+ordered by public update time. PUT or DELETE `/{storyId}` on that path to
+follow or unfollow. Follows are independent of author follows and history.
+Daily totals in `guestbook_daily_events` contain no content or identifiers.
+A new reader note increments `note` in its transaction. Invitations and
+card clicks use best-effort POSTs to `/v1/public/guestbooks/events/{event}`
+(`invitation` or `story-open`), so these are approximate, not unique readers.
 
 Each feed entry carries `viewerCanPost`: whether the viewer may reply on the
 wall that entry sits on. The wall policy exists once, as the SQL expression

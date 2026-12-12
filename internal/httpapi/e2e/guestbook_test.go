@@ -859,3 +859,116 @@ func TestGuestbookReplyPageContract(t *testing.T) {
 	// The entry is still checked against the wall it is addressed through.
 	get(t, publicWallOf(bob)+"/"+id+"/replies?limit=5", alice).expect(http.StatusNotFound)
 }
+
+func TestGuestbookStoryVisibilityAndBlocks(t *testing.T) {
+	reset(t)
+	newProfile(t, alice, "alice_w", "everyone")
+	newProfile(t, bob, "bob_w", "everyone")
+	id := newPublishedStory(t, alice, "Lighthouse")["id"].(string)
+	body := map[string]any{"content": "Two cups", "storyId": id, "spoiler": true}
+	note := call(t, "POST", guestbookOf(alice), bob, body).expect(http.StatusCreated).json()
+	for _, entry := range []map[string]any{note, wallEntries(t, alice, "")[0], wallEntriesFor(t, bob, "all")[0]} {
+		if entry["story"].(map[string]any)["id"] != id || entry["spoiler"] != true {
+			t.Fatal(entry)
+		}
+	}
+	block := "/v1/guestbooks/me/blocks/" + bob
+	call(t, "PUT", block, alice, nil).expect(http.StatusNoContent)
+	call(t, "POST", guestbookOf(alice), bob, body).expect(http.StatusForbidden)
+	call(t, "POST", guestbookOf(alice)+"/"+note["id"].(string)+"/replies", bob, map[string]any{"content": "reply"}).expect(http.StatusForbidden)
+	if wallEntriesFor(t, bob, "all")[0]["viewerCanPost"] != false {
+		t.Fatal("blocked viewer can reply")
+	}
+	call(t, "DELETE", block, alice, nil).expect(http.StatusNoContent)
+	story := get(t, "/v1/stories/"+id, alice).expect(http.StatusOK).json()
+	call(t, "PATCH", "/v1/stories/"+id, alice, map[string]any{"title": "Lighthouse", "description": "d", "authorName": "a", "tags": []string{"x"}, "published": false}, ifMatch(rev(t, story))).expect(http.StatusOK)
+	call(t, "POST", guestbookOf(alice), bob, body).expect(http.StatusUnprocessableEntity)
+	for _, entry := range []map[string]any{wallEntries(t, alice, "")[0], wallEntriesFor(t, bob, "all")[0]} {
+		if entry["story"] != nil || entry["content"] != "Two cups" {
+			t.Fatal(entry)
+		}
+	}
+}
+
+func TestReaderNotesAndThanks(t *testing.T) {
+	reset(t)
+	newProfile(t, alice, "alice_w", "everyone")
+	story := newPublishedStory(t, alice, "Lighthouse")["id"].(string)
+	body := map[string]any{"content": "Lovely", "storyId": story, "readerRequestId": "82596461-6945-4811-a335-3268ebd1a71f"}
+	post := func() string { return call(t, "POST", guestbookOf(alice), bob, body).expect(201).json()["id"].(string) }
+	id := post()
+	if post() != id || len(wallEntries(t, alice, "")) != 1 {
+		t.Fatal("duplicate reader note")
+	}
+	thanks := guestbookOf(alice) + "/" + id + "/thanks"
+	call(t, "PUT", thanks, bob, nil).expect(403)
+	call(t, "PUT", thanks, alice, nil).expect(204)
+	if wallEntriesFor(t, bob, "all")[0]["thanked"] != true {
+		t.Fatal("missing acknowledgement")
+	}
+	call(t, "DELETE", thanks, alice, nil).expect(204)
+	if wallEntries(t, alice, "")[0]["thanked"] == true {
+		t.Fatal("undo failed")
+	}
+	call(t, "PUT", "/v1/guestbooks/me/blocks/"+bob, alice, nil).expect(204)
+	if get(t, "/v1/guestbooks/"+alice+"/access", bob).expect(200).json()["canPost"] != false {
+		t.Fatal("blocked invitation")
+	}
+	call(t, "POST", "/v1/public/guestbooks/events/note", "", nil).expect(422)
+	call(t, "POST", "/v1/public/guestbooks/events/invitation", "", nil).expect(204)
+	path := "/v1/me/story-follows"
+	call(t, "PUT", path+"/"+story, bob, nil).expect(204)
+	if len(get(t, path, bob).expect(200).list()) != 1 || len(get(t, path, alice).expect(200).list()) != 0 {
+		t.Fatal("follow visibility")
+	}
+	call(t, "DELETE", path+"/"+story, bob, nil).expect(204)
+	if len(get(t, path, bob).expect(200).list()) != 0 {
+		t.Fatal("unfollow failed")
+	}
+}
+
+func TestGuestbookCustomization(t *testing.T) {
+	reset(t)
+	newProfile(t, alice, "alice_w", "everyone")
+	read := "/v1/public/guestbooks/" + alice + "/settings"
+	writePath := "/v1/guestbooks/" + alice + "/settings"
+	settings := func() map[string]any { return get(t, read, "").expect(200).json() }
+	if settings()["welcome"] != "" {
+		t.Fatal("unexpected welcome")
+	}
+	id := newPublishedStory(t, alice, "First Light")["id"].(string)
+	body := map[string]any{"welcome": "What was your favorite scene?", "feedback": []string{"questions"}, "storyId": id, "introduction": "Begin here"}
+	call(t, "PUT", writePath, bob, body).expect(403)
+	call(t, "PUT", "/v1/guestbooks/"+bob+"/settings", bob, body).expect(422)
+	call(t, "PUT", writePath, alice, body).expect(204)
+	if x := settings(); x["story"].(map[string]any)["id"] != id || x["welcome"] != body["welcome"] {
+		t.Fatal(x)
+	}
+	note := call(t, "POST", guestbookOf(alice), bob, map[string]any{"content": "Why?", "kind": "question", "spoiler": true}).expect(201).json()
+	postEntry(t, alice, alice, "newer")
+	path := "/" + note["id"].(string) + "/pin"
+	call(t, "PUT", guestbookOf(alice)+path, bob, nil).expect(403)
+	call(t, "PUT", guestbookOf(bob)+path, bob, nil).expect(403)
+	call(t, "PUT", guestbookOf(alice)+path, alice, nil).expect(204)
+	call(t, "PUT", writePath, alice, body).expect(204)
+	page := get(t, publicWallOf(alice)+"?limit=1", "").expect(200).json()
+	if page["pinned"].(map[string]any)["spoiler"] != true || page["nextCursor"] == nil {
+		t.Fatal(page)
+	}
+	if x := get(t, publicWallOf(alice)+"?kind=appreciation", "").expect(200).json(); x["pinned"] != nil || len(x["entries"].([]any)) != 0 {
+		t.Fatal(x)
+	}
+	if x := get(t, publicWallOf(alice)+"?kind=question", "").expect(200).json(); len(x["entries"].([]any)) != 1 {
+		t.Fatal(x)
+	}
+	call(t, "DELETE", guestbookOf(alice)+"/"+note["id"].(string), bob, nil).expect(204)
+	if settings()["pinnedId"] != nil {
+		t.Fatal("stale pin")
+	}
+	story := get(t, "/v1/stories/"+id, alice).expect(200).json()
+	call(t, "PATCH", "/v1/stories/"+id, alice, map[string]any{"title": "First Light", "description": "d", "authorName": "a", "tags": []string{"x"}, "published": false}, ifMatch(rev(t, story))).expect(200)
+	if x := settings(); x["story"] != nil || x["introduction"] != "" {
+		t.Fatal(x)
+	}
+	call(t, "PUT", writePath, alice, body).expect(422)
+}
