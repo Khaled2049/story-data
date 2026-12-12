@@ -106,6 +106,10 @@ func (s *Server) public(w http.ResponseWriter, r *http.Request) {
 		respond(w, x, err)
 		return
 	}
+	if len(p) >= 5 && p[2] == "chapters" && p[4] == "paragraph-comments" && r.Method == http.MethodGet {
+		s.publicParagraphComments(w, r, storyID, p)
+		return
+	}
 	if len(p) == 4 && p[2] == "chapters" && r.Method == http.MethodGet {
 		if _, err := uuid.Parse(p[3]); err != nil {
 			notFound(w)
@@ -116,4 +120,36 @@ func (s *Server) public(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	notFound(w)
+}
+
+// Paragraph comment reads vary by viewer (likedByMe) and move with every new
+// comment, so neither is cached.
+func (s *Server) publicParagraphComments(w http.ResponseWriter, r *http.Request, storyID string, p []string) {
+	if _, err := uuid.Parse(p[3]); err != nil {
+		notFound(w)
+		return
+	}
+	chapterID := p[3]
+	if len(p) == 6 && p[5] == "summary" {
+		x, err := s.store.GetParagraphCommentSummary(r.Context(), storyID, chapterID)
+		respond(w, x, err)
+		return
+	}
+	if len(p) != 5 {
+		notFound(w)
+		return
+	}
+	q := r.URL.Query()
+	if q.Get("detached") == "true" {
+		x, err := s.store.ListParagraphComments(r.Context(), storyID, chapterID, s.optionalUser(r), "", 0, true)
+		respond(w, x, err)
+		return
+	}
+	index, err := strconv.Atoi(q.Get("index"))
+	if err != nil || index < 0 || q.Get("anchor") == "" {
+		writeError(w, http.StatusBadRequest, "anchor and a non-negative index are required")
+		return
+	}
+	x, err := s.store.ListParagraphComments(r.Context(), storyID, chapterID, s.optionalUser(r), q.Get("anchor"), index, false)
+	respond(w, x, err)
 }

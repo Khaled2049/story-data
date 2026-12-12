@@ -40,10 +40,11 @@ type PublicStory struct {
 	// The last change a reader could see, not the author's last draft save.
 	UpdatedAt time.Time `json:"updatedAt"`
 	// NextChapterOn is omitted once the date has passed; see publicNextChapterOn.
-	CompletionStatus    string     `json:"completionStatus"`
-	NextChapterOn       string     `json:"nextChapterOn,omitempty"`
-	ReaderNote          string     `json:"readerNote,omitempty"`
-	ReaderNoteUpdatedAt *time.Time `json:"readerNoteUpdatedAt,omitempty"`
+	CompletionStatus      string     `json:"completionStatus"`
+	NextChapterOn         string     `json:"nextChapterOn,omitempty"`
+	ReaderNote            string     `json:"readerNote,omitempty"`
+	ReaderNoteUpdatedAt   *time.Time `json:"readerNoteUpdatedAt,omitempty"`
+	ParagraphCommentsOpen bool       `json:"paragraphCommentsOpen"`
 }
 
 type PublicChapter struct {
@@ -86,7 +87,7 @@ const publicStoryColumns = `s.id, s.owner_id, s.title, s.description, COALESCE(p
   COALESCE((SELECT array_agg(st.tag ORDER BY st.tag) FROM story_tags st WHERE st.story_id=s.id), '{}'),
   (SELECT count(*) FROM chapters c WHERE c.story_id=s.id AND c.published_at IS NOT NULL),
   s.paragraph_style,
-  s.completion_status, ` + publicNextChapterOn + `, s.reader_note, s.reader_note_updated_at`
+  s.completion_status, ` + publicNextChapterOn + `, s.reader_note, s.reader_note_updated_at, s.paragraph_comments_open`
 
 const publicStoryFrom = `
 FROM stories s
@@ -365,7 +366,7 @@ func (s *Store) publicChapters(ctx context.Context, storyID string, content bool
 func scanPublicStory(row pgx.Row, extra ...any) (PublicStory, error) {
 	var x PublicStory
 	var id uuid.UUID
-	dest := []any{&id, &x.AuthorID, &x.Title, &x.Description, &x.AuthorName, &x.Category, &x.TargetAudience, &x.Language, &x.Copyright, &x.CoverImageURL, &x.ThumbnailURL, &x.Views, &x.CreatedAt, &x.UpdatedAt, &x.LikeCount, &x.AverageRating, &x.RatingsCount, &x.Tags, &x.ChapterCount, &x.ParagraphStyle, &x.CompletionStatus, &x.NextChapterOn, &x.ReaderNote, &x.ReaderNoteUpdatedAt}
+	dest := []any{&id, &x.AuthorID, &x.Title, &x.Description, &x.AuthorName, &x.Category, &x.TargetAudience, &x.Language, &x.Copyright, &x.CoverImageURL, &x.ThumbnailURL, &x.Views, &x.CreatedAt, &x.UpdatedAt, &x.LikeCount, &x.AverageRating, &x.RatingsCount, &x.Tags, &x.ChapterCount, &x.ParagraphStyle, &x.CompletionStatus, &x.NextChapterOn, &x.ReaderNote, &x.ReaderNoteUpdatedAt, &x.ParagraphCommentsOpen}
 	err := row.Scan(append(dest, extra...)...)
 	x.ID = id.String()
 	return x, err

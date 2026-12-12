@@ -132,6 +132,8 @@ Migration groups correspond to product domains:
 | `000053` | An assistant thread's `edit_mode` |
 | `000054` | An assistant thread's `/compact` summary (`summary`, `summary_through`) |
 | `000055` | An assistant thread's `history_generation`, bumped by each truncation |
+| `000061` | Paragraph comments: anchor columns on `story_comments` |
+| `000062` | Comment tombstones (`removed_at`, `removed_by`), `stories.paragraph_comments_open`, the `comment.remove` audit action |
 
 **Plot events and chapters.** An event's `chapterId` is a chapter of the same
 story or null (unassigned); the store checks this before writing. Deleting a
@@ -248,7 +250,8 @@ and cascading cleanup.
 
 Admin access to other users' content is recorded in `admin_audit` (actor uid,
 action, target ID, JSON detail, time): `story.view`, `chapter.view`,
-`competition.view`, `story.delete` and `competition.delete`. A delete writes its
+`competition.view`, `story.delete`, `competition.delete` and `comment.remove`
+(`DELETE /v1/admin/comments/{id}`, whose detail keeps the removed text). A delete writes its
 row in the same transaction, so a refused delete leaves none; a view returns no
 content if its row cannot be written. Listings are not recorded. The frontend provides `/admin/stories`
 and `/admin/stories/{id}` (`/admin` redirects to the story list), with an Admin
@@ -979,6 +982,42 @@ caller read with the messages it summarised; any other answers 409. Without
 it, a `/compact` still waiting on its model call when another tab truncates
 and posts replacements would save a summary of the deleted branch and hide
 the new messages from replay.
+
+## Paragraph comments
+
+A paragraph comment is a `story_comments` row with a `chapter_id` and an
+anchor; story comments have neither, and the story comment list filters on
+`chapter_id IS NULL`. Likes, the comment quota, edit and delete are shared.
+
+- **Paragraphs** are the chapter's top-level `p` and `blockquote` elements whose
+  text is non-blank under JavaScript's `String.trim` (`ParagraphsOf` in
+  `internal/store/paragraphs.go`). The reader numbers them the same way in
+  `useChapterModel.ts`; KEEP IN SYNC, checked by the shared fixture
+  `internal/store/testdata/paragraphs.json`, which the frontend copies.
+- **Anchors.** A comment stores its paragraph's fingerprint (SHA-256 of the
+  NFC, whitespace-collapsed text, 16 hex characters), its index, which copy of
+  a repeated paragraph it was (`anchor_occurrence`) and a short excerpt. Every
+  read matches anchors against the current text, by occurrence first and then
+  the nearest index, so comments follow a paragraph when text moves around it.
+  A comment whose fingerprint is gone is *detached* and listed under
+  `?detached=true`. The browser never hashes: it posts the index and the anchor
+  the summary gave it, and a mismatch is a 409.
+- **Reads** are public and uncached:
+  `GET /v1/public/stories/{id}/chapters/{chapterId}/paragraph-comments/summary`
+  (every paragraph with its anchor and count, plus `detachedCount`) and
+  `.../paragraph-comments?anchor=&index=` or `?detached=true`.
+  `POST /v1/stories/{id}/chapters/{chapterId}/paragraph-comments` writes, and
+  is exempt from the writer agreement like story comments.
+- **Drafts.** Every paragraph comment route, including like/edit/delete through
+  the shared comment routes, needs a published story and a released chapter,
+  otherwise 404. Unreleasing hides a chapter's comments; releasing shows them again.
+- **Closing.** `stories.paragraph_comments_open` (the story PATCH's
+  `paragraphCommentsOpen`, omitted to keep it) stops new comments and replies
+  with 403; existing ones stay readable.
+- **Removal.** A comment's author or the story's owner may delete it. A comment
+  with replies becomes a tombstone (`removed` is `author`, `owner` or `admin`;
+  message, author and likes are blanked) and is deleted with its last reply.
+  This applies to story comments too.
 
 ## Writer agreement
 
