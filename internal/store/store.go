@@ -75,6 +75,8 @@ type Story struct {
 	NextChapterOn       string     `json:"nextChapterOn,omitempty"`
 	ReaderNote          string     `json:"readerNote"`
 	ReaderNoteUpdatedAt *time.Time `json:"readerNoteUpdatedAt,omitempty"`
+	// Closed stops new paragraph comments; existing ones stay readable.
+	ParagraphCommentsOpen bool `json:"paragraphCommentsOpen"`
 }
 
 // StoryListItem is a story plus the aggregates the owner's shelf renders.
@@ -158,6 +160,8 @@ type StoryInput struct {
 	// the stored value, so a client that predates the field cannot reset it.
 	ParagraphStyle string `json:"paragraphStyle"`
 	Published      bool   `json:"published"`
+	// Nil keeps the stored value, for the same reason as ParagraphStyle.
+	ParagraphCommentsOpen *bool `json:"paragraphCommentsOpen,omitempty"`
 }
 type ChapterInput struct {
 	Title    string  `json:"title"`
@@ -320,7 +324,7 @@ FROM stories s WHERE s.owner_id=$1`
 		if err := rows.Scan(&id, &x.OwnerID, &x.Title, &x.Description, &x.AuthorName, &x.Published,
 			&x.Category, &x.TargetAudience, &x.Language, &x.Copyright, &x.CoverImageURL, &x.ThumbnailURL,
 			&x.ParagraphStyle, &x.Revision, &x.CreatedAt, &x.UpdatedAt,
-			&x.CompletionStatus, &x.NextChapterOn, &x.ReaderNote, &x.ReaderNoteUpdatedAt,
+			&x.CompletionStatus, &x.NextChapterOn, &x.ReaderNote, &x.ReaderNoteUpdatedAt, &x.ParagraphCommentsOpen,
 			&x.ChapterCount, &x.WordCount, &x.Views, &x.LikeCount, &x.AverageRating, &x.RatingsCount); err != nil {
 			return nil, err
 		}
@@ -405,7 +409,7 @@ func (s *Store) UpdateStory(ctx context.Context, id, owner string, rev int64, in
 	if err = tx.QueryRow(ctx, `SELECT is_published FROM stories WHERE id=$1 AND owner_id=$2 FOR UPDATE`, id, owner).Scan(&wasPublished); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return Story{}, err
 	}
-	row := tx.QueryRow(ctx, `UPDATE stories SET title=$1, description=$2, author_name=$3, is_published=$4, category=$5, target_audience=$6, language=$7, copyright=$8, cover_image_url=$9, thumbnail_url=$10, paragraph_style=COALESCE(NULLIF($14,''),paragraph_style), revision=revision+1, updated_at=now(), public_updated_at=now() WHERE id=$11 AND owner_id=$12 AND revision=$13 RETURNING id, owner_id, title, description, author_name, is_published, COALESCE(category,''), COALESCE(target_audience,''), COALESCE(language,''), COALESCE(copyright,''), COALESCE(cover_image_url,''), COALESCE(thumbnail_url,''), paragraph_style, revision, created_at, updated_at`+readerUpdateColumns, in.Title, in.Description, in.AuthorName, in.Published, emptyToNull(in.Category), emptyToNull(in.TargetAudience), emptyToNull(in.Language), emptyToNull(in.Copyright), emptyToNull(in.CoverImageURL), emptyToNull(in.ThumbnailURL), id, owner, rev, in.ParagraphStyle)
+	row := tx.QueryRow(ctx, `UPDATE stories SET title=$1, description=$2, author_name=$3, is_published=$4, category=$5, target_audience=$6, language=$7, copyright=$8, cover_image_url=$9, thumbnail_url=$10, paragraph_style=COALESCE(NULLIF($14,''),paragraph_style), paragraph_comments_open=COALESCE($15, paragraph_comments_open), revision=revision+1, updated_at=now(), public_updated_at=now() WHERE id=$11 AND owner_id=$12 AND revision=$13 RETURNING id, owner_id, title, description, author_name, is_published, COALESCE(category,''), COALESCE(target_audience,''), COALESCE(language,''), COALESCE(copyright,''), COALESCE(cover_image_url,''), COALESCE(thumbnail_url,''), paragraph_style, revision, created_at, updated_at`+readerUpdateColumns, in.Title, in.Description, in.AuthorName, in.Published, emptyToNull(in.Category), emptyToNull(in.TargetAudience), emptyToNull(in.Language), emptyToNull(in.Copyright), emptyToNull(in.CoverImageURL), emptyToNull(in.ThumbnailURL), id, owner, rev, in.ParagraphStyle, in.ParagraphCommentsOpen)
 	story, err := scanStory(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Story{}, s.classifyWrite(ctx, "stories", id, owner)
@@ -712,7 +716,7 @@ func (s *Store) classifyChapterWrite(ctx context.Context, storyID, id, owner str
 func scanStory(row pgx.Row) (Story, error) {
 	var x Story
 	var id uuid.UUID
-	err := row.Scan(&id, &x.OwnerID, &x.Title, &x.Description, &x.AuthorName, &x.Published, &x.Category, &x.TargetAudience, &x.Language, &x.Copyright, &x.CoverImageURL, &x.ThumbnailURL, &x.ParagraphStyle, &x.Revision, &x.CreatedAt, &x.UpdatedAt, &x.CompletionStatus, &x.NextChapterOn, &x.ReaderNote, &x.ReaderNoteUpdatedAt)
+	err := row.Scan(&id, &x.OwnerID, &x.Title, &x.Description, &x.AuthorName, &x.Published, &x.Category, &x.TargetAudience, &x.Language, &x.Copyright, &x.CoverImageURL, &x.ThumbnailURL, &x.ParagraphStyle, &x.Revision, &x.CreatedAt, &x.UpdatedAt, &x.CompletionStatus, &x.NextChapterOn, &x.ReaderNote, &x.ReaderNoteUpdatedAt, &x.ParagraphCommentsOpen)
 	x.ID = id.String()
 	return x, err
 }

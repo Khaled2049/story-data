@@ -67,6 +67,7 @@ func New(s *store.Store, a *auth.Verifier, origins []string, rl RateLimit) http.
 	m.HandleFunc("/v1/admin/stories/", x.adminStories)
 	m.HandleFunc("/v1/admin/competitions", x.adminCompetitions)
 	m.HandleFunc("/v1/admin/competitions/", x.adminCompetitions)
+	m.HandleFunc("/v1/admin/comments/", x.adminComment)
 	m.HandleFunc("/v1/admin/members", x.adminMembers)
 	m.HandleFunc("/v1/admin/members/", x.adminMember)
 	m.HandleFunc("/v1/competition-drafts", x.competitionDrafts)
@@ -157,6 +158,9 @@ func (s *Server) story(w http.ResponseWriter, r *http.Request) {
 	}
 	// Reader interactions and deletion remain available without a writer agreement.
 	workspace := len(p) == 1 || p[1] == "reader-update" || p[1] == "chapters" || p[1] == "characters" || p[1] == "places" || p[1] == "plots" || p[1] == "assistant-threads" || p[1] == "voice-profile" || p[1] == "memory"
+	if len(p) == 4 && p[1] == "chapters" && p[3] == "paragraph-comments" {
+		workspace = false
+	}
 	if workspace && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) {
 		if err := s.store.RequireWriterAgreement(r.Context(), uid); err != nil {
 			respond(w, nil, err)
@@ -271,6 +275,26 @@ func (s *Server) story(w http.ResponseWriter, r *http.Request) {
 		}
 		x, e := s.store.SetChapterPublication(r.Context(), p[0], p[2], uid, rev, *in.Published)
 		respond(w, x, e)
+		return
+	}
+	if len(p) == 4 && p[1] == "chapters" && p[3] == "paragraph-comments" {
+		if !uuidPath(w, p[2]) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			method(w)
+			return
+		}
+		var in store.ParagraphCommentInput
+		if !decode(w, r, &in) {
+			return
+		}
+		x, e := s.store.CreateParagraphComment(r.Context(), p[0], p[2], uid, in)
+		if e == nil {
+			write(w, http.StatusCreated, x)
+		} else {
+			respond(w, nil, e)
+		}
 		return
 	}
 	if len(p) == 4 && p[1] == "chapters" && p[3] == "summary" && r.Method == http.MethodPut {
@@ -600,3 +624,20 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 }
 func method(w http.ResponseWriter)   { writeError(w, http.StatusMethodNotAllowed, "method not allowed") }
 func notFound(w http.ResponseWriter) { writeError(w, http.StatusNotFound, "not found") }
+
+func (s *Server) adminComment(w http.ResponseWriter, r *http.Request) {
+	uid, ok := s.admin(w, r)
+	if !ok {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/v1/admin/comments/"), "/")
+	if !uuidPath(w, id) {
+		return
+	}
+	if r.Method != http.MethodDelete {
+		method(w)
+		return
+	}
+	respond(w, nil, s.store.AdminRemoveComment(r.Context(), uid, id))
+}

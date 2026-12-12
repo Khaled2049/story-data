@@ -1,0 +1,18 @@
+{
+  "_comment": "KEEP IN SYNC: chapter HTML -> commentable paragraphs. Run by story-data (paragraphs_test.go) and by the reader (taleTribe-frontend tests/paragraphIndex.test.ts, which keeps a copy). text is the normalized paragraph text.",
+  "cases": [
+    { "name": "plain paragraphs", "html": "<p>One.</p><p>Two.</p>", "paragraphs": ["One.", "Two."] },
+    { "name": "blank paragraphs are skipped", "html": "<p></p><p><br></p><p>   </p><p>Real.</p>", "paragraphs": ["Real."] },
+    { "name": "nbsp-only paragraph is blank", "html": "<p>&nbsp;</p><p>After.</p>", "paragraphs": ["After."] },
+    { "name": "byte order mark only is blank", "html": "<p>﻿</p><p>E.</p>", "paragraphs": ["E."] },
+    { "name": "inline marks", "html": "<p>She <strong>ran</strong>, <em>fast</em>.</p>", "paragraphs": ["She ran, fast."] },
+    { "name": "line break inside a paragraph", "html": "<p>Line one<br>line two</p>", "paragraphs": ["Line one line two"] },
+    { "name": "headings, lists, rules and images are not commentable", "html": "<h2>Title</h2><p>A.</p><ul><li>x</li></ul><hr><img src=\"https://firebasestorage.googleapis.com/x.png\"><p>B.</p>", "paragraphs": ["A.", "B."] },
+    { "name": "blockquote holding paragraphs is one block", "html": "<blockquote><p>Q1</p><p>Q2</p></blockquote><p>C.</p>", "paragraphs": ["Q1 Q2", "C."] },
+    { "name": "repeated paragraphs both count", "html": "<p>Again.</p><p>Again.</p>", "paragraphs": ["Again.", "Again."] },
+    { "name": "loose text and divs are not paragraphs", "html": "loose text<div>div text</div><p>D.</p>", "paragraphs": ["D."] },
+    { "name": "an unclosed p is closed by the next", "html": "<p>Outer<p>Inner</p>", "paragraphs": ["Outer", "Inner"] },
+    { "name": "editor output with alignment and an empty line", "html": "<p style=\"text-align: center\">Centered.</p><p></p><p>Next.</p>", "paragraphs": ["Centered.", "Next."] },
+    { "name": "whitespace runs collapse", "html": "<p>  Wide\n\n   gaps\there. </p>", "paragraphs": ["Wide gaps here."] }
+  ]
+}

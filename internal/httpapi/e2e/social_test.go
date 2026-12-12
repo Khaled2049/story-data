@@ -245,9 +245,9 @@ func TestSocialCommentValidationAndAuth(t *testing.T) {
 		expect(http.StatusForbidden)
 	call(t, "DELETE", base+"/"+id, carol, nil).expect(http.StatusForbidden)
 
-	// Pinned as-is: the story's own author cannot remove a comment on their
-	// work. The guestbook deliberately allows the wall owner to; this does not.
-	call(t, "DELETE", base+"/"+id, alice, nil).expect(http.StatusForbidden)
+	// The story's owner may remove any comment on their work, as the
+	// guestbook's wall owner may.
+	call(t, "DELETE", base+"/"+id, alice, nil).expect(http.StatusNoContent)
 }
 
 func TestSocialCommentReplies(t *testing.T) {
@@ -281,14 +281,14 @@ func TestSocialCommentReplies(t *testing.T) {
 		map[string]any{"message": "x", "parentId": "not-a-uuid"}).
 		expect(http.StatusNotFound)
 
-	// Deleting a parent takes its replies with it, silently — the reply's
-	// author is given no warning and the response carries no count.
+	// Deleting a parent that has replies leaves a tombstone, without its text
+	// or author, so the replies keep their context.
 	call(t, "DELETE", commentsPath(storyID)+"/"+parentID, bob, nil).
 		expect(http.StatusNoContent)
 	after := get(t, publicCommentsPath(storyID), "").
 		expect(http.StatusOK).list()
-	if len(after) != 0 {
-		t.Errorf("expected the reply to cascade with its parent, got %v", after)
+	if len(after) != 2 || after[0]["removed"] != "author" || after[0]["message"] != "" || after[0]["userId"] != "" {
+		t.Errorf("expected a tombstone and its reply, got %v", after)
 	}
 }
 

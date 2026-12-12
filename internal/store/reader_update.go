@@ -17,7 +17,7 @@ const (
 )
 
 // readerUpdateColumns follows the base story columns wherever scanStory reads them.
-const readerUpdateColumns = `, completion_status, COALESCE(to_char(next_chapter_on,'YYYY-MM-DD'),''), reader_note, reader_note_updated_at`
+const readerUpdateColumns = `, completion_status, COALESCE(to_char(next_chapter_on,'YYYY-MM-DD'),''), reader_note, reader_note_updated_at, paragraph_comments_open`
 
 // publicNextChapterOn hides a date that has passed, since an overdue promise
 // reads as an abandoned story. A date carries no timezone, so it stays visible
