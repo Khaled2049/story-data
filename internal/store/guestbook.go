@@ -15,17 +15,37 @@ import (
 
 const guestbookPageSize = 10
 
+type GuestbookStory struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Author string `json:"author"`
+	Cover  string `json:"cover,omitempty"`
+}
+
+// Never snapshot public metadata in a note. Unpublishing hides the entire reference.
+const guestbookBookJSON = `jsonb_build_object(
+ 'id',s.id,'title',s.title,'author',COALESCE(p.username,s.author_name),
+ 'cover',COALESCE(NULLIF(s.thumbnail_url,''),s.cover_image_url,''))`
+const visibleReview = ` AND (e.review_id IS NULL OR EXISTS(SELECT 1 FROM stories visible WHERE visible.id=e.story_id AND visible.is_published))`
+const guestbookAttachment = `CASE WHEN e.review_id IS NOT NULL THEN (` + reviewSelect + reviewFrom + ` WHERE r.id=e.review_id) END,e.kind,e.thanked,e.spoiler, (SELECT ` + guestbookBookJSON + publicStoryFrom + ` WHERE s.id=e.story_id AND s.is_published)`
+
 type GuestbookEntry struct {
-	ID             string    `json:"id"`
-	OwnerID        string    `json:"ownerId"`
-	AuthorID       string    `json:"authorId"`
-	AuthorUsername string    `json:"authorUsername"`
-	Content        string    `json:"content"`
-	CreatedAt      time.Time `json:"createdAt"`
-	CommentCount   int       `json:"commentCount"`
-	UpvoteCount    int       `json:"upvoteCount"`
-	DownvoteCount  int       `json:"downvoteCount"`
-	UserVote       string    `json:"userVote,omitempty"`
+	Discovery      json.RawMessage `json:"discovery,omitempty"`
+	Review         json.RawMessage `json:"review,omitempty"`
+	Kind           string          `json:"kind"`
+	Thanked        bool            `json:"thanked,omitempty"`
+	Story          *GuestbookStory `json:"story,omitempty"`
+	Spoiler        bool            `json:"spoiler,omitempty"`
+	ID             string          `json:"id"`
+	OwnerID        string          `json:"ownerId"`
+	AuthorID       string          `json:"authorId"`
+	AuthorUsername string          `json:"authorUsername"`
+	Content        string          `json:"content"`
+	CreatedAt      time.Time       `json:"createdAt"`
+	CommentCount   int             `json:"commentCount"`
+	UpvoteCount    int             `json:"upvoteCount"`
+	DownvoteCount  int             `json:"downvoteCount"`
+	UserVote       string          `json:"userVote,omitempty"`
 }
 type GuestbookReply struct {
 	ID             string    `json:"id"`
@@ -41,9 +61,11 @@ type GuestbookReply struct {
 	UserVote       string    `json:"userVote,omitempty"`
 }
 type GuestbookPage struct {
-	Entries    []GuestbookEntry `json:"entries"`
-	NextCursor string           `json:"nextCursor,omitempty"`
-	TotalCount int              `json:"totalCount"`
+	Pinned        *GuestbookEntry  `json:"pinned,omitempty"`
+	ViewerBlocked bool             `json:"viewerBlocked,omitempty"`
+	Entries       []GuestbookEntry `json:"entries"`
+	NextCursor    string           `json:"nextCursor,omitempty"`
+	TotalCount    int              `json:"totalCount"`
 }
 type GuestbookReplyPage struct {
 	Replies    []GuestbookReply `json:"replies"`
@@ -67,7 +89,10 @@ type guestbookCursor struct {
 	ID        string    `json:"id"`
 }
 
-func (s *Store) ListGuestbookEntries(ctx context.Context, ownerID, viewerID, cursor string, limit int) (GuestbookPage, error) {
+func (s *Store) ListGuestbookEntries(ctx context.Context, ownerID, viewerID, cursor string, limit int, kind string) (GuestbookPage, error) {
+	if kind != "" && !validGuestbookKind(kind) {
+		return GuestbookPage{}, ErrValidation
+	}
 	if limit <= 0 {
 		limit = guestbookPageSize
 	}
@@ -75,7 +100,7 @@ func (s *Store) ListGuestbookEntries(ctx context.Context, ownerID, viewerID, cur
 		limit = 50
 	}
 	args := []any{ownerID, viewerID}
-	where := "WHERE e.owner_id=$1"
+	where := "WHERE e.owner_id=$1" + visibleReview
 	if cursor != "" {
 		c, err := decodeGuestbookCursor(cursor)
 		if err != nil {
@@ -84,8 +109,12 @@ func (s *Store) ListGuestbookEntries(ctx context.Context, ownerID, viewerID, cur
 		args = append(args, c.CreatedAt, c.ID)
 		where += " AND (e.created_at,e.id) < ($3,$4)"
 	}
+	if kind != "" {
+		args = append(args, kind)
+		where += " AND e.kind=$" + strconvArg(len(args))
+	}
 	args = append(args, limit+1)
-	rows, err := s.db.Query(ctx, `SELECT e.id,e.owner_id,e.author_id,COALESCE(p.username,'unknown'),e.content,e.created_at,
+	rows, err := s.db.Query(ctx, `SELECT e.id,e.owner_id,e.author_id,COALESCE(p.username,'unknown'),e.content,e.created_at,`+discoveryColumns("$2")+","+guestbookAttachment+`,
  (SELECT count(*) FROM guestbook_replies r WHERE r.entry_id=e.id),
  (SELECT count(*) FROM guestbook_entry_votes v WHERE v.entry_id=e.id AND v.vote='up'),
  (SELECT count(*) FROM guestbook_entry_votes v WHERE v.entry_id=e.id AND v.vote='down'),
@@ -111,13 +140,24 @@ func (s *Store) ListGuestbookEntries(ctx context.Context, ownerID, viewerID, cur
 		page.Entries = items[:limit]
 		page.NextCursor, _ = encodeGuestbookCursor(page.Entries[limit-1])
 	}
-	if err := s.db.QueryRow(ctx, `SELECT count(*) FROM guestbook_entries WHERE owner_id=$1`, ownerID).Scan(&page.TotalCount); err != nil {
+	var pin *uuid.UUID
+	if err := s.db.QueryRow(ctx, `SELECT count(*), (SELECT pinned_id FROM guestbook_settings WHERE owner_id=$1), EXISTS(SELECT 1 FROM guestbook_blocks WHERE owner_id=$1 AND user_id=$2) FROM guestbook_entries e WHERE e.owner_id=$1`+visibleReview, ownerID, viewerID).Scan(&page.TotalCount, &pin, &page.ViewerBlocked); err != nil {
 		return GuestbookPage{}, err
+	}
+	// The pin is separate so older clients and chronological cursors remain unchanged.
+	if cursor == "" && pin != nil {
+		entry, err := s.guestbookEntry(ctx, pin.String(), viewerID)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return GuestbookPage{}, err
+		}
+		if err == nil && entry.OwnerID == ownerID && (kind == "" || entry.Kind == kind) {
+			page.Pinned = &entry
+		}
 	}
 	return page, nil
 }
 
-func (s *Store) ListPersonalWall(ctx context.Context, viewerID, filter, cursor string, limit int) (GuestbookActivityPage, error) {
+func (s *Store) ListPersonalWall(ctx context.Context, viewerID, filter, cursor string, limit int, kind string) (GuestbookActivityPage, error) {
 	if limit <= 0 {
 		limit = guestbookPageSize
 	}
@@ -134,9 +174,16 @@ func (s *Store) ListPersonalWall(ctx context.Context, viewerID, filter, cursor s
 		args = append(args, c.CreatedAt, c.ID)
 		before = " AND (e.created_at,e.id) < ($2,$3)"
 	}
+	if kind != "" {
+		if !validGuestbookKind(kind) {
+			return GuestbookActivityPage{}, ErrValidation
+		}
+		args = append(args, kind)
+		before += " AND e.kind=$" + strconvArg(len(args))
+	}
 	args = append(args, limit+1)
 	top := " ORDER BY e.created_at DESC,e.id DESC LIMIT $" + strconvArg(len(args))
-	newest := before + top
+	newest := before + visibleReview + top
 
 	// Each branch reads its own newest page through an index that is already
 	// in feed order, and the page is the newest rows of their union. Filtering
@@ -148,7 +195,7 @@ func (s *Store) ListPersonalWall(ctx context.Context, viewerID, filter, cursor s
 	// A page of the followed feed can only hold an author's newest rows, so a
 	// page per author is enough and the cost scales with the follow count.
 	followed := `(SELECT x.id,x.created_at FROM user_follows f CROSS JOIN LATERAL
-  (SELECT e.id,e.created_at FROM guestbook_entries e WHERE e.author_id=f.followed_id` + newest + `) x
+  (SELECT e.id,e.created_at FROM guestbook_entries e WHERE e.author_id=f.followed_id` + discoveryAllowed + newest + `) x
   WHERE f.follower_id=$1)`
 	var candidates string
 	switch filter {
@@ -159,12 +206,14 @@ func (s *Store) ListPersonalWall(ctx context.Context, viewerID, filter, cursor s
 		candidates = followed
 	case "mine":
 		candidates = own
+	case "community":
+		candidates = "SELECT e.id,e.created_at FROM guestbook_entries e WHERE e.community" + discoveryAllowed + newest
 	default:
 		return GuestbookActivityPage{}, ErrValidation
 	}
 	rows, err := s.db.Query(ctx, `WITH candidates AS (`+candidates+`),
  page AS (SELECT id FROM candidates e`+top+`)
- SELECT e.id,e.owner_id,COALESCE(po.username,'unknown'),e.author_id,COALESCE(pa.username,'unknown'),e.content,e.created_at,
+ SELECT e.id,e.owner_id,COALESCE(po.username,'unknown'),e.author_id,COALESCE(pa.username,'unknown'),e.content,e.created_at,`+discoveryColumns("$1")+","+guestbookAttachment+`,
  (SELECT count(*) FROM guestbook_replies r WHERE r.entry_id=e.id),
  (SELECT count(*) FROM guestbook_entry_votes v WHERE v.entry_id=e.id AND v.vote='up'),
  (SELECT count(*) FROM guestbook_entry_votes v WHERE v.entry_id=e.id AND v.vote='down'),
@@ -300,7 +349,13 @@ func (s *Store) ListGuestbookReplyPage(ctx context.Context, ownerID, entryID, vi
 	return page, err
 }
 
-func (s *Store) CreateGuestbookEntry(ctx context.Context, ownerID, authorID, content string) (GuestbookEntry, error) {
+func (s *Store) CreateGuestbookEntry(ctx context.Context, ownerID, authorID, content, storyID string, spoiler bool, readerRequest *uuid.UUID, kind string, extra DiscoveryInput) (GuestbookEntry, error) {
+	if kind == "" {
+		kind = "note"
+	}
+	if !validGuestbookKind(kind) || kind == "review" {
+		return GuestbookEntry{}, ErrValidation
+	}
 	if err := s.canPostGuestbook(ctx, ownerID, authorID); err != nil {
 		return GuestbookEntry{}, err
 	}
@@ -313,13 +368,59 @@ func (s *Store) CreateGuestbookEntry(ctx context.Context, ownerID, authorID, con
 		return GuestbookEntry{}, err
 	}
 	defer tx.Rollback(ctx)
-	if err = s.consumeGuestbookQuota(ctx, tx, authorID, "entry_count", 10); err != nil {
+	var story *uuid.UUID
+	if storyID != "" {
+		parsed, err := uuid.Parse(storyID)
+		if err != nil {
+			return GuestbookEntry{}, ErrValidation
+		}
+		story = &parsed
+	}
+	if readerRequest != nil && (extra.Community || extra.ChapterID != nil || extra.ClubID != nil || len(extra.Books) > 0 || extra.Stamp != "" || extra.Signature != "") {
+		return GuestbookEntry{}, ErrValidation
+	}
+	rev, err := extra.validate(ctx, tx, kind, ownerID == authorID, story)
+	if err != nil {
 		return GuestbookEntry{}, err
 	}
 	id := uuid.New()
-	_, err = tx.Exec(ctx, `INSERT INTO guestbook_entries(id,owner_id,author_id,content) VALUES($1,$2,$3,$4)`, id, ownerID, authorID, content)
+	result, err := tx.Exec(ctx, `INSERT INTO guestbook_entries(id,owner_id,author_id,content,story_id,spoiler,reader_request_id,kind,
+ community,chapter_id,quote_revision,quotation,club_id,list_books,signature,stamp)
+ SELECT $1,$2,$3,$4,$5::uuid,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16 WHERE $5::uuid IS NULL OR EXISTS
+ (SELECT 1 FROM stories WHERE id=$5 AND is_published) ON CONFLICT(author_id,reader_request_id) DO NOTHING`, id, ownerID, authorID, content, story, spoiler, readerRequest, kind,
+		extra.Community, extra.ChapterID, rev, extra.Quote, extra.ClubID, extra.Books, extra.Signature, extra.Stamp)
 	if err != nil {
 		return GuestbookEntry{}, err
+	}
+	if result.RowsAffected() == 0 {
+		// A retry after a lost response returns the first note without a second quota charge.
+		if readerRequest == nil {
+			return GuestbookEntry{}, ErrValidation
+		}
+		err = tx.QueryRow(ctx, `SELECT id FROM guestbook_entries WHERE author_id=$1 AND reader_request_id=$2 AND owner_id=$3 AND content=$4 AND story_id IS NOT DISTINCT FROM $5 AND spoiler=$6 AND kind=$7`, authorID, readerRequest, ownerID, content, story, spoiler, kind).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return GuestbookEntry{}, ErrValidation
+		}
+		if err != nil {
+			return GuestbookEntry{}, err
+		}
+	} else {
+		if err = s.consumeGuestbookQuota(ctx, tx, authorID, "entry_count", 10); err != nil {
+			return GuestbookEntry{}, err
+		}
+
+		if kind == "note" || kind == "appreciation" || kind == "question" {
+			if _, err = tx.Exec(ctx, `INSERT INTO guestbook_daily_events(event)
+ SELECT 'first-note' WHERE NOT EXISTS(SELECT 1 FROM guestbook_entries WHERE author_id=$1 AND id<>$2 AND kind IN ('note','question','appreciation'))
+ ON CONFLICT(day,event) DO UPDATE SET total=guestbook_daily_events.total+1`, authorID, id); err != nil {
+				return GuestbookEntry{}, err
+			}
+		}
+		if readerRequest != nil {
+			if _, err = tx.Exec(ctx, countGuestbookEvent, "note"); err != nil {
+				return GuestbookEntry{}, err
+			}
+		}
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return GuestbookEntry{}, err
@@ -357,7 +458,7 @@ func (s *Store) CreateGuestbookReply(ctx context.Context, ownerID, entryID, auth
 	if parentID != "" {
 		parent = parentID
 	}
-	cmd, err := tx.Exec(ctx, `INSERT INTO guestbook_replies(id,entry_id,parent_id,author_id,content) SELECT $1,$2,$3,$4,$5 WHERE EXISTS(SELECT 1 FROM guestbook_entries WHERE id=$2 AND owner_id=$6) AND ($3::uuid IS NULL OR EXISTS(SELECT 1 FROM guestbook_replies WHERE id=$3 AND entry_id=$2))`, id, entryID, parent, authorID, content, ownerID)
+	cmd, err := tx.Exec(ctx, `INSERT INTO guestbook_replies(id,entry_id,parent_id,author_id,content) SELECT $1,$2,$3,$4,$5 WHERE EXISTS(SELECT 1 FROM guestbook_entries WHERE id=$2 AND owner_id=$6 AND review_id IS NULL) AND ($3::uuid IS NULL OR EXISTS(SELECT 1 FROM guestbook_replies WHERE id=$3 AND entry_id=$2))`, id, entryID, parent, authorID, content, ownerID)
 	if err != nil {
 		return GuestbookReply{}, err
 	}
@@ -471,7 +572,7 @@ func (s *Store) ListFollowers(ctx context.Context, user string) ([]string, error
 func guestbookCanPostSQL(owner, caller string) string {
 	followsOwner := `EXISTS(SELECT 1 FROM user_follows WHERE follower_id=` + caller + ` AND followed_id=` + owner + `)`
 	ownerFollows := `EXISTS(SELECT 1 FROM user_follows WHERE follower_id=` + owner + ` AND followed_id=` + caller + `)`
-	return `(` + owner + `=` + caller + ` OR CASE COALESCE((SELECT guestbook_policy FROM public_profiles WHERE user_id=` + owner + `),'everyone')
+	return `(` + owner + `=` + caller + ` OR NOT EXISTS(SELECT 1 FROM guestbook_blocks b WHERE b.owner_id=` + owner + ` AND b.user_id=` + caller + `) AND CASE COALESCE((SELECT guestbook_policy FROM public_profiles WHERE user_id=` + owner + `),'everyone')
   WHEN 'everyone' THEN true
   WHEN 'followers' THEN ` + followsOwner + `
   WHEN 'following' THEN ` + ownerFollows + `
@@ -479,10 +580,16 @@ func guestbookCanPostSQL(owner, caller string) string {
   ELSE false END)`
 }
 
-func (s *Store) canPostGuestbook(ctx context.Context, owner, caller string) error {
+func (s *Store) GuestbookAccess(ctx context.Context, owner, caller string) (bool, error) {
 	var allowed bool
-	if e := s.db.QueryRow(ctx, `SELECT `+guestbookCanPostSQL("$1::text", "$2::text"), owner, caller).Scan(&allowed); e != nil {
-		return e
+	err := s.db.QueryRow(ctx, `SELECT `+guestbookCanPostSQL("$1::text", "$2::text"), owner, caller).Scan(&allowed)
+	return allowed, err
+}
+
+func (s *Store) canPostGuestbook(ctx context.Context, owner, caller string) error {
+	allowed, err := s.GuestbookAccess(ctx, owner, caller)
+	if err != nil {
+		return err
 	}
 	if !allowed {
 		return ErrForbidden
@@ -521,10 +628,7 @@ func (s *Store) replyForOwner(ctx context.Context, owner, entry, reply string) e
 	return nil
 }
 func (s *Store) guestbookEntry(ctx context.Context, id, viewer string) (GuestbookEntry, error) {
-	var x GuestbookEntry
-	var uid uuid.UUID
-	e := s.db.QueryRow(ctx, `SELECT e.id,e.owner_id,e.author_id,COALESCE(p.username,'unknown'),e.content,e.created_at,(SELECT count(*) FROM guestbook_replies r WHERE r.entry_id=e.id),(SELECT count(*) FROM guestbook_entry_votes v WHERE v.entry_id=e.id AND v.vote='up'),(SELECT count(*) FROM guestbook_entry_votes v WHERE v.entry_id=e.id AND v.vote='down'),COALESCE((SELECT v.vote FROM guestbook_entry_votes v WHERE v.entry_id=e.id AND v.user_id=$2),'') FROM guestbook_entries e LEFT JOIN public_profiles p ON p.user_id=e.author_id WHERE e.id=$1`, id, viewer).Scan(&uid, &x.OwnerID, &x.AuthorID, &x.AuthorUsername, &x.Content, &x.CreatedAt, &x.CommentCount, &x.UpvoteCount, &x.DownvoteCount, &x.UserVote)
-	x.ID = uid.String()
+	x, e := scanGuestbookEntry(s.db.QueryRow(ctx, `SELECT e.id,e.owner_id,e.author_id,COALESCE(p.username,'unknown'),e.content,e.created_at,`+discoveryColumns("$2")+","+guestbookAttachment+`,(SELECT count(*) FROM guestbook_replies r WHERE r.entry_id=e.id),(SELECT count(*) FROM guestbook_entry_votes v WHERE v.entry_id=e.id AND v.vote='up'),(SELECT count(*) FROM guestbook_entry_votes v WHERE v.entry_id=e.id AND v.vote='down'),COALESCE((SELECT v.vote FROM guestbook_entry_votes v WHERE v.entry_id=e.id AND v.user_id=$2),'') FROM guestbook_entries e LEFT JOIN public_profiles p ON p.user_id=e.author_id WHERE e.id=$1`+visibleReview, id, viewer))
 	if errors.Is(e, pgx.ErrNoRows) {
 		return x, ErrNotFound
 	}
@@ -548,14 +652,14 @@ func (s *Store) guestbookReply(ctx context.Context, id, viewer string) (Guestboo
 func scanGuestbookEntry(row pgx.Row) (GuestbookEntry, error) {
 	var x GuestbookEntry
 	var id uuid.UUID
-	e := row.Scan(&id, &x.OwnerID, &x.AuthorID, &x.AuthorUsername, &x.Content, &x.CreatedAt, &x.CommentCount, &x.UpvoteCount, &x.DownvoteCount, &x.UserVote)
+	e := row.Scan(&id, &x.OwnerID, &x.AuthorID, &x.AuthorUsername, &x.Content, &x.CreatedAt, &x.Discovery, &x.Review, &x.Kind, &x.Thanked, &x.Spoiler, &x.Story, &x.CommentCount, &x.UpvoteCount, &x.DownvoteCount, &x.UserVote)
 	x.ID = id.String()
 	return x, e
 }
 func scanGuestbookActivityEntry(row pgx.Row) (GuestbookActivityEntry, error) {
 	var x GuestbookActivityEntry
 	var id uuid.UUID
-	e := row.Scan(&id, &x.OwnerID, &x.OwnerUsername, &x.AuthorID, &x.AuthorUsername, &x.Content, &x.CreatedAt, &x.CommentCount, &x.UpvoteCount, &x.DownvoteCount, &x.UserVote, &x.ViewerCanPost)
+	e := row.Scan(&id, &x.OwnerID, &x.OwnerUsername, &x.AuthorID, &x.AuthorUsername, &x.Content, &x.CreatedAt, &x.Discovery, &x.Review, &x.Kind, &x.Thanked, &x.Spoiler, &x.Story, &x.CommentCount, &x.UpvoteCount, &x.DownvoteCount, &x.UserVote, &x.ViewerCanPost)
 	x.ID = id.String()
 	return x, e
 }
@@ -595,3 +699,51 @@ func decodeGuestbookCursor(v string) (guestbookCursor, error) {
 	return x, nil
 }
 func strconvArg(n int) string { return fmt.Sprint(n) }
+
+type GuestbookBlock struct {
+	UserID   string `json:"userId"`
+	Username string `json:"username"`
+}
+
+func (s *Store) GuestbookBlocks(ctx context.Context, owner string) ([]GuestbookBlock, error) {
+	rows, err := s.db.Query(ctx, `SELECT b.user_id,COALESCE(p.username,b.user_id) FROM guestbook_blocks b
+ LEFT JOIN public_profiles p ON p.user_id=b.user_id WHERE b.owner_id=$1 ORDER BY 2`, owner)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[GuestbookBlock])
+}
+
+func (s *Store) SetGuestbookBlock(ctx context.Context, owner, user string, block bool) error {
+	if owner == user || user == "" || len(user) > 128 {
+		return ErrValidation
+	}
+	query := `DELETE FROM guestbook_blocks WHERE owner_id=$1 AND user_id=$2`
+	if block {
+		query = `INSERT INTO guestbook_blocks(owner_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING`
+	}
+	_, err := s.db.Exec(ctx, query, owner, user)
+	return err
+}
+
+func (s *Store) ThankGuestbookEntry(ctx context.Context, owner, entry, caller string, thanked bool) error {
+	if owner != caller {
+		return ErrForbidden
+	}
+	result, err := s.db.Exec(ctx, `UPDATE guestbook_entries SET thanked=$3 WHERE id=$1 AND owner_id=$2 AND author_id<>owner_id`, entry, owner, thanked)
+	if err == nil && result.RowsAffected() == 0 {
+		return ErrForbidden
+	}
+	return err
+}
+
+const countGuestbookEvent = `INSERT INTO guestbook_daily_events(event) VALUES($1)
+ ON CONFLICT(day,event) DO UPDATE SET total=guestbook_daily_events.total+1`
+
+func (s *Store) RecordGuestbookEvent(ctx context.Context, event string) error {
+	if event != "invitation" && event != "story-open" && event != "continue" && event != "report-click" {
+		return ErrValidation
+	}
+	_, err := s.db.Exec(ctx, countGuestbookEvent, event)
+	return err
+}
