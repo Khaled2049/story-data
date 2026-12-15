@@ -46,6 +46,8 @@ func New(s *store.Store, a *auth.Verifier, origins []string, rl RateLimit) http.
 	m := http.NewServeMux()
 	m.HandleFunc("/health", x.health)
 	m.HandleFunc("/v1/me/writer-agreement", x.writerAgreement)
+	m.HandleFunc("/v1/me/tours", x.tours)
+	m.HandleFunc("/v1/me/tours/", x.tours)
 	m.HandleFunc("/v1/public/", x.public)
 	m.HandleFunc("/v1/public/profiles", x.profiles)
 	m.HandleFunc("/v1/public/profiles/", x.profiles)

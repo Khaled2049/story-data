@@ -134,6 +134,7 @@ Migration groups correspond to product domains:
 | `000055` | An assistant thread's `history_generation`, bumped by each truncation |
 | `000061` | Paragraph comments: anchor columns on `story_comments` |
 | `000062` | Comment tombstones (`removed_at`, `removed_by`), `stories.paragraph_comments_open`, the `comment.remove` audit action |
+| `000063` | Onboarding tour progress (`user_tours`) |
 
 **Plot events and chapters.** An event's `chapterId` is a chapter of the same
 story or null (unassigned); the store checks this before writing. Deleting a
@@ -1041,6 +1042,23 @@ attestation text in the frontend's `docs/legal` archive.
 Deploy the API/migration and frontend together. Older clients that create stories
 without first recording agreement will receive 403. Local seeding records
 agreement only for synthetic fixture accounts through the dev-auth API.
+
+## Onboarding tour progress
+
+`GET /v1/me/tours`, `PUT` and `DELETE /v1/me/tours/{tourId}`
+(`internal/store/tours.go`) keep how far a member got through the web app's
+onboarding tours, so a tour finished on one device does not start again on
+another. It is private UI state: only the member reads or writes it, service
+callers are refused (it is not in `serviceRoutes`), and nothing else in the
+service reads it.
+
+- `tourId` is a pattern (`^[a-z][a-z0-9_-]{0,31}$`), not an enum, so the
+  frontend adds tours without a migration. `MaxToursPerUser` (20) bounds the
+  rows; updating a tour already recorded never counts against it.
+- `PUT` is last-write-wins with no `If-Match`: the record is a bookmark, and a
+  lost update only means a tour resumes one step off.
+- `DELETE` is idempotent and is how the frontend's "take the tour again" resets
+  one.
 
 ## Standalone iOS reader CORS
 

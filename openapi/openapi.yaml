@@ -148,6 +148,38 @@ paths:
           content: { application/json: { schema: { $ref: '#/components/schemas/WriterAgreement' } } }
         '401': { description: Authentication required }
         '422': { description: Missing confirmation or outdated policy version }
+  /v1/me/tours:
+    get:
+      summary: This member's progress through the web app's onboarding tours
+      description: Private, owner-only. A tour with no record was never started.
+      security: [{ firebaseBearer: [] }]
+      responses:
+        '200':
+          description: One record per tour the member has started, ordered by tourId; [] when none
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/TourProgress' } } } }
+        '401': { description: Authentication required }
+  /v1/me/tours/{tourId}:
+    parameters:
+      - { name: tourId, in: path, required: true, schema: { type: string, pattern: '^[a-z][a-z0-9_-]{0,31}$' } }
+    put:
+      summary: Record progress through one tour (last write wins, no If-Match)
+      security: [{ firebaseBearer: [] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/TourProgressInput' } } }
+      responses:
+        '200':
+          description: The stored record
+          content: { application/json: { schema: { $ref: '#/components/schemas/TourProgress' } } }
+        '401': { description: Authentication required }
+        '404': { description: tourId does not match the pattern }
+        '422': { description: Invalid status, stepId or version, or the member already has 20 other tours }
+    delete:
+      summary: Forget progress so the tour starts afresh; idempotent
+      security: [{ firebaseBearer: [] }]
+      responses:
+        '204': { description: Deleted, or there was nothing to delete }
+        '401': { description: Authentication required }
   /health:
     get:
       responses: { '200': { description: Healthy } }
@@ -652,6 +684,22 @@ components:
         acknowledgePrivacy: { type: boolean, enum: [true] }
         attestRights: { type: boolean, enum: [true] }
         adult: { type: boolean, enum: [true] }
+    TourProgress:
+      type: object
+      required: [tourId, status, stepId, version, updatedAt]
+      properties:
+        tourId: { type: string }
+        status: { type: string, enum: [in_progress, completed, dismissed] }
+        stepId: { type: string, nullable: true }
+        version: { type: integer }
+        updatedAt: { type: string, format: date-time }
+    TourProgressInput:
+      type: object
+      required: [status, version]
+      properties:
+        status: { type: string, enum: [in_progress, completed, dismissed] }
+        stepId: { type: string, nullable: true, minLength: 1, maxLength: 64 }
+        version: { type: integer, minimum: 1, maximum: 1000 }
     StoryInput:
       type: object
       required: [title]
