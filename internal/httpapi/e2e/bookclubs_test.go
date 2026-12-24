@@ -229,7 +229,7 @@ func platformBook(storyID, title string) map[string]any {
 	}
 }
 
-func setClubBook(t *testing.T, uid, clubID string, book map[string]any, want int) {
+func setClubBook(t *testing.T, uid, clubID string, book any, want int) {
 	t.Helper()
 	call(t, "PATCH", clubPath(clubID)+"/settings", uid,
 		map[string]any{"bookOfTheMonth": book}).expect(want)
@@ -684,6 +684,73 @@ func TestBookClubUnknownAndMalformedIDs(t *testing.T) {
 }
 
 // ── fan-out ─────────────────────────────────────────────────────────────────
+
+func clubSummary(t *testing.T, id string) map[string]any {
+	t.Helper()
+	for _, c := range get(t, "/v1/book-clubs?view=summary", "").expect(http.StatusOK).list() {
+		if c["id"] == id {
+			return c
+		}
+	}
+	t.Fatalf("club %s missing from the summary list", id)
+	return nil
+}
+
+func TestBookClubSummaryNamesTheCurrentBook(t *testing.T) {
+	reset(t)
+	id := newClub(t, alice, "Readers")["id"].(string)
+	if got, ok := clubSummary(t, id)["book"]; ok {
+		t.Errorf("a club with no book should omit it, got %v", got)
+	}
+
+	setClubBook(t, alice, id, map[string]any{
+		"id": "g1", "source": "google",
+		"volumeInfo": map[string]any{
+			"title": "Dune", "authors": []string{"Frank Herbert"},
+			"description": "long",
+			"imageLinks":  map[string]any{"thumbnail": "https://example.com/dune.jpg"},
+		},
+	}, http.StatusOK)
+	book := clubSummary(t, id)["book"].(map[string]any)
+	if book["title"] != "Dune" || book["thumbnail"] != "https://example.com/dune.jpg" ||
+		fmt.Sprint(book["authors"]) != "[Frank Herbert]" {
+		t.Errorf("unexpected book summary: %v", book)
+	}
+	if _, ok := book["description"]; ok {
+		t.Error("the summary should not carry the book's description")
+	}
+
+	// The blob is only checked for being JSON, so odd shapes must not fail the
+	// public list.
+	setClubBook(t, alice, id, map[string]any{
+		"volumeInfo": map[string]any{"title": "Odd", "authors": "not a list"},
+	}, http.StatusOK)
+	if book = clubSummary(t, id)["book"].(map[string]any); fmt.Sprint(book["authors"]) != "[]" {
+		t.Errorf("malformed authors should read as none, got %v", book["authors"])
+	}
+	setClubBook(t, alice, id, "just a string", http.StatusOK)
+	if got, ok := clubSummary(t, id)["book"]; ok {
+		t.Errorf("a non-object book should be omitted, got %v", got)
+	}
+}
+
+func TestBookClubSummaryHidesAnUnpublishedBook(t *testing.T) {
+	reset(t)
+	story := newPublishedStory(t, bob, "Piranesi")
+	storyID := story["id"].(string)
+	id := newClub(t, alice, "Readers")["id"].(string)
+	setClubBook(t, alice, id, platformBook(storyID, "Piranesi"), http.StatusOK)
+	if clubSummary(t, id)["book"] == nil {
+		t.Fatal("a published story should be named in the summary")
+	}
+	call(t, "PATCH", "/v1/stories/"+storyID, bob, map[string]any{
+		"title": "Piranesi", "description": "d", "authorName": "a",
+		"tags": []string{"x"}, "published": false,
+	}, ifMatch(int64(story["revision"].(float64)))).expect(http.StatusOK)
+	if got := clubSummary(t, id)["book"]; got != nil {
+		t.Errorf("summary still names an unpublished story: %v", got)
+	}
+}
 
 // The club read hydrates members, prompts, responses, polls, options and votes.
 // Done naively that is a query per row at four levels; this test pins the cost
