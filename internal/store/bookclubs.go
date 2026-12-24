@@ -151,15 +151,43 @@ func (s *Store) ListBookClubs(ctx context.Context, limit int) ([]BookClub, error
 // BookClubInput, so a client editing from a summary must be able to send the
 // current value back.
 type BookClubSummary struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Image       string `json:"image"`
-	Category    string `json:"category"`
-	Activity    string `json:"activity"`
-	CreatorID   string `json:"creatorId"`
-	MemberCount int    `json:"memberCount"`
-	MeetUp      string `json:"meetUp,omitempty"`
+	ID          string           `json:"id"`
+	Name        string           `json:"name"`
+	Description string           `json:"description"`
+	Image       string           `json:"image"`
+	Category    string           `json:"category"`
+	Activity    string           `json:"activity"`
+	CreatorID   string           `json:"creatorId"`
+	MemberCount int              `json:"memberCount"`
+	MeetUp      string           `json:"meetUp,omitempty"`
+	Book        *ClubBookSummary `json:"book,omitempty"`
+}
+
+// ClubBookSummary names the club's current book without its description, which
+// can run to kilobytes.
+type ClubBookSummary struct {
+	Title     string   `json:"title"`
+	Authors   []string `json:"authors"`
+	Thumbnail string   `json:"thumbnail,omitempty"`
+}
+
+// clubBookSummary reads a stored book leniently: the blob is client-supplied
+// and only checked for being JSON, so one odd club must not fail the list.
+func clubBookSummary(title, authors, thumbnail *string) *ClubBookSummary {
+	if title == nil || strings.TrimSpace(*title) == "" {
+		return nil
+	}
+	book := &ClubBookSummary{Title: *title, Authors: []string{}}
+	if authors != nil {
+		var names []string
+		if json.Unmarshal([]byte(*authors), &names) == nil && names != nil {
+			book.Authors = names
+		}
+	}
+	if thumbnail != nil {
+		book.Thumbnail = *thumbnail
+	}
+	return book
 }
 
 func (s *Store) ListBookClubSummaries(ctx context.Context, limit int) ([]BookClubSummary, error) {
@@ -169,7 +197,9 @@ func (s *Store) ListBookClubSummaries(ctx context.Context, limit int) ([]BookClu
 	if limit > maxClubPageSize {
 		limit = maxClubPageSize
 	}
-	rows, err := s.db.Query(ctx, `SELECT c.id,c.name,c.description,c.image,c.category,c.activity,c.owner_id,c.meetup,(SELECT count(*) FROM book_club_members m WHERE m.club_id=c.id) FROM book_clubs c ORDER BY c.updated_at DESC LIMIT $1`, limit)
+	rows, err := s.db.Query(ctx, `SELECT c.id,c.name,c.description,c.image,c.category,c.activity,c.owner_id,c.meetup,(SELECT count(*) FROM book_club_members m WHERE m.club_id=c.id),
+  b.book#>>'{volumeInfo,title}',b.book#>>'{volumeInfo,authors}',b.book#>>'{volumeInfo,imageLinks,thumbnail}'
+  FROM book_clubs c CROSS JOIN LATERAL (SELECT `+clubBookSelect+` AS book) b ORDER BY c.updated_at DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -178,10 +208,12 @@ func (s *Store) ListBookClubSummaries(ctx context.Context, limit int) ([]BookClu
 	for rows.Next() {
 		var c BookClubSummary
 		var id uuid.UUID
-		if err = rows.Scan(&id, &c.Name, &c.Description, &c.Image, &c.Category, &c.Activity, &c.CreatorID, &c.MeetUp, &c.MemberCount); err != nil {
+		var title, authors, thumbnail *string
+		if err = rows.Scan(&id, &c.Name, &c.Description, &c.Image, &c.Category, &c.Activity, &c.CreatorID, &c.MeetUp, &c.MemberCount, &title, &authors, &thumbnail); err != nil {
 			return nil, err
 		}
 		c.ID = id.String()
+		c.Book = clubBookSummary(title, authors, thumbnail)
 		x = append(x, c)
 	}
 	return x, rows.Err()
