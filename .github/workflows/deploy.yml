@@ -5,11 +5,7 @@ on:
     branches: [main]
   workflow_dispatch: null
 
-# One deploy at a time. Terraform's GCS backend locks state, so a second apply
-# would block rather than corrupt — but queueing here keeps the image tag that
-# gets applied matched to the commit that built it, and makes a failed run
-# obvious instead of interleaved. Never cancel in progress: killing a run
-# mid-apply leaves the lock held.
+# Serialize releases and manual infrastructure applies.
 concurrency:
   group: story-data-production
   cancel-in-progress: false
@@ -72,18 +68,11 @@ jobs:
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed  # v2
         with:
           workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
-          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+          service_account: deploy-story-data@story-6f89f.iam.gserviceaccount.com
 
       - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f  # v2
       - name: Configure Docker for Artifact Registry
         run: gcloud auth configure-docker ${REGION}-docker.pkg.dev --quiet
-
-      - name: Ensure the Artifact Registry repository exists
-        run: |
-          gcloud artifacts repositories describe "$REPOSITORY" \
-            --location="$REGION" --project="$PROJECT_ID" >/dev/null 2>&1 ||
-          gcloud artifacts repositories create "$REPOSITORY" \
-            --repository-format=docker --location="$REGION" --project="$PROJECT_ID"
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
       - name: Build & push
@@ -98,35 +87,15 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd  # v3
-        with:
-          terraform_version: 1.14.4
-          terraform_wrapper: false
-
-      # The API's role cannot run DDL and refuses to start on an old schema, so
-      # the migrate job moves to the new image and runs before anything else.
-      - name: Migrate the database
-        working-directory: terraform
+      - name: Release application image
+        id: release
         run: |
-          terraform init
-          terraform apply -auto-approve -input=false \
-            -target=google_cloud_run_v2_job.migrate \
-            -var="image=$REGION-docker.pkg.dev/$PROJECT_ID/$REPOSITORY/api:${INPUT_GITHUB_SHA}"
-          gcloud run jobs execute novelsync-story-data-migrate \
-            --region="$REGION" --project="$PROJECT_ID" --wait
-        env:
-          INPUT_GITHUB_SHA: ${{ github.sha }}
-
-      - name: Terraform apply
-        working-directory: terraform
-        run: |
-          terraform apply -auto-approve -input=false \
-            -var="image=$REGION-docker.pkg.dev/$PROJECT_ID/$REPOSITORY/api:${INPUT_GITHUB_SHA}"
-
-        env:
-          INPUT_GITHUB_SHA: ${{ github.sha }}
-          # Where the security alerts go; unset leaves them console-only.
-          TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+          set -euo pipefail
+          image="$REGION-docker.pkg.dev/$PROJECT_ID/$REPOSITORY/api:$GITHUB_SHA"
+          gcloud run jobs update novelsync-story-data-migrate --region="$REGION" --image="$image"
+          gcloud run jobs execute novelsync-story-data-migrate --region="$REGION" --wait
+          gcloud run jobs update novelsync-story-data-sync-recs --region="$REGION" --image="$image"
+          gcloud run services update novelsync-story-data --region="$REGION" --image="$image"
       - name: Verify the new revision serves traffic
         run: |
           url="$(gcloud run services describe "$SERVICE" --region="$REGION" \
