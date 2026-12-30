@@ -80,10 +80,12 @@ go run ./cmd/api migrate
 ```
 
 Locally the API also migrates on startup (`MIGRATE_ON_START`, default true).
-Production sets it false: the API logs in as `story_data_api`, which cannot
-run DDL, and the deploy runs the `novelsync-story-data-migrate` job as the
-schema owner first. The API then only checks that the database has reached
-its newest migration, and refuses to start if it has not.
+In production and on Cloud Run it defaults to false and `true` is refused, and
+a Cloud Run service must set `AUTH_MODE=production` explicitly or it does not
+start. The API logs in as `story_data_api`, which cannot run DDL, and the
+deploy runs the `novelsync-story-data-migrate` job as the schema owner first.
+The API then only checks that the database has reached its newest migration,
+and refuses to start if it has not.
 
 ### Database roles
 

@@ -145,10 +145,11 @@ destroyed with the resource they belonged to.
 
 ## Rollback
 
-- **story-data API:** add a version of `story-data-database-url-app` holding the
-  owner URL and set `MIGRATE_ON_START` back to true. The API runs as before,
-  minus the protection. (The role check only runs when `MIGRATE_ON_START` is
-  false.)
+- **story-data API:** there is no switch back to the owner login. A deployed
+  process never migrates on start, and `store.CheckRuntimeRole` refuses an
+  owner or superuser URL for the API and the `sync-recs` job alike. Fix the
+  `story_data_api` grants with a new migration, or roll back to an earlier
+  image.
 - **agents:** point its Terraform back at `story-data-neon-database-url`.
 - **recs:** disable the newest version of each recs secret so `latest` falls
   back to the `recs_service` URL, until cleanup drops that role.
