@@ -8,9 +8,13 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/kh1011/novelsync-story-data/internal/auth"
+	"github.com/kh1011/novelsync-story-data/internal/httpapi"
 	"github.com/kh1011/novelsync-story-data/internal/store"
 )
 
@@ -264,5 +268,61 @@ func TestWorldbuildingListsDoNotFanOut(t *testing.T) {
 		if len(es) != 1 || es[0].(map[string]any)["name"] != p["name"].(string)+" event" || len(es[0].(map[string]any)["characterIds"].([]any)) != 1 {
 			t.Errorf("events of %v = %v", p["name"], es)
 		}
+	}
+}
+
+// A write that waits on a held lock gives up with a retryable answer instead
+// of keeping its connection.
+func TestServingPoolGivesUpOnAHeldLock(t *testing.T) {
+	reset(t)
+	story := newStory(t, alice, "Locked")
+	cfg, err := pgxpool.ParseConfig(testPool.Config().ConnString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !store.ServingLimits(cfg) {
+		t.Fatal("limits were not applied to a direct host")
+	}
+	for _, p := range []string{"statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout"} {
+		if cfg.ConnConfig.RuntimeParams[p] == "" {
+			t.Errorf("%s is unset", p)
+		}
+	}
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "100ms"
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	srv := httptest.NewServer(httpapi.New(store.New(pool), auth.New("dev", "", ""), nil, httpapi.RateLimit{}))
+	defer srv.Close()
+
+	tx, err := testPool.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err = tx.Exec(context.Background(), `SELECT 1 FROM stories WHERE id=$1 FOR UPDATE`, story["id"]); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest("POST", srv.URL+worldPath(story["id"].(string), "places"), strings.NewReader(`{"name":"Harbor"}`))
+	req.Header.Set("X-User-ID", alice)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", res.StatusCode)
+	}
+}
+
+func TestServingLimitsSkipAPooledHost(t *testing.T) {
+	cfg, err := pgxpool.ParseConfig("postgres://u:p@ep-x-pooler.us-east-2.aws.neon.tech/db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.ServingLimits(cfg) || cfg.ConnConfig.RuntimeParams["statement_timeout"] != "" {
+		t.Fatal("startup parameters were set for a host that refuses them")
 	}
 }

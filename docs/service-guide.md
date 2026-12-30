@@ -451,6 +451,16 @@ which lets one slow client hold a goroutine indefinitely. `serve` drains on
 before an instance goes away. Both are covered by tests in `cmd/api`, since
 `go vet` does not catch either.
 
+**Time and memory per request.** A request has 30 seconds, waiting for a
+database connection included (`requestTimeout`). The serving pool also sets
+`statement_timeout` 15s, `lock_timeout` 5s and an idle-in-transaction limit
+(`store.ServingLimits`); `migrate`, `sync-recs` and `settle-due` do not get
+them, nor does a Neon `-pooler` host, which refuses them. Running out of any
+answers a `503` with `Retry-After`, and nothing was committed. Lists are
+encoded one element at a time (`write`), and the image sets
+`GOMEMLIMIT=400MiB` for the 512 MiB instance. Cloud Run sends an instance at
+most 20 requests at once.
+
 ## Input validation
 
 `internal/store/validate.go` holds the ceilings and the URL rule; every write

@@ -54,6 +54,12 @@ resource "google_cloud_run_v2_service" "api" {
   template {
     service_account = data.google_service_account.runtime.email
 
+    # An instance has 10 database connections and 512 MiB. The default of 80
+    # requests at once would queue most of them and hold their responses in
+    # memory together. The server gives up on a request after 30 seconds.
+    max_instance_request_concurrency = 20
+    timeout                          = "60s"
+
     scaling {
       min_instance_count = 0
       max_instance_count = 5
