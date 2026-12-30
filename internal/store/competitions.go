@@ -244,9 +244,9 @@ func (s *Store) transferTx(ctx context.Context, tx pgx.Tx, key, reason, competit
 	}
 	// ledger_postings is keyed (transfer_key, account_id), so an account that
 	// appears twice in one transfer aborts the whole insert with 23505. Merge
-	// here rather than in each caller: settlement legitimately credits one
-	// account from two sources (prize refund + host fee share when the creator
-	// is also the recipient), and that must post as a single net line.
+	// here rather than in each caller, so a caller may credit one account from
+	// two sources (a refunded prize and a refunded fee, say) and have it post as
+	// a single net line.
 	ps, e = mergePostings(ps)
 	if e != nil {
 		return e
@@ -730,7 +730,7 @@ func (s *Store) JoinCompetition(ctx context.Context, id, user string) error {
 	if e != nil {
 		return e
 	}
-	// The host keeps the fee share and gets the prize back with no winner, so
+	// The host takes a fee share, or the prize back with no winner, so
 	// they may neither enter nor vote; joining is the gate for both.
 	if user == creator {
 		return ErrForbidden
@@ -969,40 +969,11 @@ func (s *Store) cancelCompetition(ctx context.Context, id, user string, admin bo
 	if c.Phase == "cancelled" {
 		return s.competition(ctx, id, user)
 	}
-	posts := map[string]*big.Int{account(c.CreatorID): new(big.Int)}
-	rows, e := tx.Query(ctx, `SELECT user_id,amount::text FROM competition_contributions WHERE competition_id=$1 AND state='held'`, id)
+	ps, e := refundPostings(ctx, tx, c)
 	if e != nil {
 		return c, e
 	}
-	for rows.Next() {
-		var u, a string
-		if e = rows.Scan(&u, &a); e != nil {
-			rows.Close()
-			return c, e
-		}
-		n, _ := new(big.Int).SetString(a, 10)
-		if posts[account(u)] == nil {
-			posts[account(u)] = new(big.Int)
-		}
-		posts[account(u)].Add(posts[account(u)], n)
-	}
-	rows.Close()
-	if e = rows.Err(); e != nil {
-		return c, e
-	}
-	seed, _ := new(big.Int).SetString(c.PrizePool.Amount, 10)
-	posts[account(c.CreatorID)].Add(posts[account(c.CreatorID)], seed)
-	total := new(big.Int)
-	for _, n := range posts {
-		total.Add(total, n)
-	}
-	ps := []posting{{escrow(id), new(big.Int).Neg(total).String()}}
-	for a, n := range posts {
-		if n.Sign() > 0 {
-			ps = append(ps, posting{a, n.String()})
-		}
-	}
-	if total.Sign() > 0 {
+	if len(ps) > 1 {
 		if e = s.transferTx(ctx, tx, "escrow:refund:competition:"+id, "escrow:refund", id, ps); e != nil {
 			return c, e
 		}
@@ -1010,7 +981,7 @@ func (s *Store) cancelCompetition(ctx context.Context, id, user string, admin bo
 	if _, e = tx.Exec(ctx, `UPDATE competitions SET phase='cancelled',entry_fees_held=0,cancellation_reason=$1,updated_at=now() WHERE id=$2`, reason, id); e != nil {
 		return c, e
 	}
-	if _, e = tx.Exec(ctx, `UPDATE competition_contributions SET state='refunded',updated_at=now() WHERE competition_id=$1 AND state='held'`, id); e != nil {
+	if e = markFeesRefunded(ctx, tx, id); e != nil {
 		return c, e
 	}
 	if before != nil {
@@ -1022,6 +993,43 @@ func (s *Store) cancelCompetition(ctx context.Context, id, user string, admin bo
 		return c, e
 	}
 	return s.competition(ctx, id, user)
+}
+
+// refundPostings empties a competition's escrow back to where it came from:
+// the prize to the host and every held entry fee to whoever paid it. The
+// caller holds the competition's row lock.
+func refundPostings(ctx context.Context, tx pgx.Tx, c Competition) ([]posting, error) {
+	total, ok := new(big.Int).SetString(c.PrizePool.Amount, 10)
+	if !ok {
+		return nil, fmt.Errorf("competition %s has a malformed prize", c.ID)
+	}
+	ps := []posting{}
+	if total.Sign() > 0 {
+		ps = append(ps, posting{account(c.CreatorID), total.String()})
+	}
+	rows, e := tx.Query(ctx, `SELECT user_id,amount::text FROM competition_contributions WHERE competition_id=$1 AND state='held'`, c.ID)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var u, a string
+		if e = rows.Scan(&u, &a); e != nil {
+			return nil, e
+		}
+		n, ok := new(big.Int).SetString(a, 10)
+		if !ok {
+			return nil, fmt.Errorf("competition %s holds a malformed entry fee", c.ID)
+		}
+		total.Add(total, n)
+		ps = append(ps, posting{account(u), a})
+	}
+	return append(ps, posting{escrow(c.ID), new(big.Int).Neg(total).String()}), rows.Err()
+}
+
+func markFeesRefunded(ctx context.Context, tx pgx.Tx, id string) error {
+	_, e := tx.Exec(ctx, `UPDATE competition_contributions SET state='refunded',updated_at=now() WHERE competition_id=$1 AND state='held'`, id)
+	return e
 }
 
 // ListSubmissions is the external read, and a submission list is a membership
@@ -1388,8 +1396,8 @@ func (s *Store) settleCompetition(ctx context.Context, id, user string, admin bo
 	if c.Phase != "voting" && c.Phase != "settling" {
 		return c, ErrValidation
 	}
-	// Nobody, admin included, may settle while voting is still open: an early
-	// settle at zero ballots hands the host the prize and their fee share.
+	// Nobody, admin included, may settle while voting is still open: it would
+	// decide the result on part of the ballots.
 	if open {
 		return c, ErrValidation
 	}
@@ -1426,23 +1434,30 @@ func (s *Store) settleCompetition(ctx context.Context, id, user string, admin bo
 	if len(subs) > 0 && votes[subs[0].UserID] > 0 {
 		winner = subs[0].UserID
 	}
-	post := []posting{{escrow(id), "-" + c.PrizePool.Amount}}
+	var post []posting
 	if winner == "" {
-		post = append(post, posting{account(c.CreatorID), c.PrizePool.Amount})
-	} else {
-		post = append(post, posting{account(winner), c.PrizePool.Amount})
-	}
-	fees, _ := new(big.Int).SetString(c.EntryFeesHeld, 10)
-	if fees != nil && fees.Sign() > 0 {
-		platform := new(big.Int).Div(new(big.Int).Mul(fees, big.NewInt(int64(c.FeeBps))), big.NewInt(10000))
-		host := new(big.Int).Sub(fees, platform)
-		prize, _ := new(big.Int).SetString(c.PrizePool.Amount, 10)
-		post[0].delta = new(big.Int).Neg(new(big.Int).Add(prize, fees)).String()
-		if platform.Sign() > 0 {
-			post = append(post, posting{"platform:treasury", platform.String()})
+		// Nobody was judged, so nobody pays for it: entrants get their fees
+		// back and the platform takes no share, as when a contest is cancelled.
+		if post, e = refundPostings(ctx, tx, c); e != nil {
+			return c, e
 		}
-		if host.Sign() > 0 {
-			post = append(post, posting{account(c.CreatorID), host.String()})
+		if e = markFeesRefunded(ctx, tx, id); e != nil {
+			return c, e
+		}
+	} else {
+		post = []posting{{escrow(id), "-" + c.PrizePool.Amount}, {account(winner), c.PrizePool.Amount}}
+		fees, _ := new(big.Int).SetString(c.EntryFeesHeld, 10)
+		if fees != nil && fees.Sign() > 0 {
+			platform := new(big.Int).Div(new(big.Int).Mul(fees, big.NewInt(int64(c.FeeBps))), big.NewInt(10000))
+			host := new(big.Int).Sub(fees, platform)
+			prize, _ := new(big.Int).SetString(c.PrizePool.Amount, 10)
+			post[0].delta = new(big.Int).Neg(new(big.Int).Add(prize, fees)).String()
+			if platform.Sign() > 0 {
+				post = append(post, posting{"platform:treasury", platform.String()})
+			}
+			if host.Sign() > 0 {
+				post = append(post, posting{account(c.CreatorID), host.String()})
+			}
 		}
 	}
 	if e = s.transferTx(ctx, tx, "escrow:release:"+id, "escrow:release", id, post); e != nil {

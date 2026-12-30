@@ -347,8 +347,13 @@ silently reverting to the default. Ballot size is capped per competition by
 `competitions.max_votes_per_user`.
 
 The **creator** may not join their own competition (`403`), and so can neither
-enter nor vote in it. They keep the host share of entry fees and get the prize
-back when nobody wins, so they must have no say in the result.
+enter nor vote in it. They take the host share of entry fees, or the prize back
+when nobody wins, so they must have no say in the result.
+
+When a competition settles with a winner, the entry fees are split between the
+host and the platform. When it settles with no votes, every held fee goes back
+to whoever paid it and the prize to the host, with no platform share, as on a
+cancellation.
 
 ### Host actions on a competition
 
@@ -377,9 +382,8 @@ voting is open:
 - `CastBallot` refuses (`422`) once `now() >= voting_deadline_at`, including a
   recast of an existing ballot.
 - `SettleCompetition` refuses (`422`) while `now() < voting_deadline_at`, for
-  the creator and admins alike. Settling early at zero ballots would return the
-  prize and the host's fee share to the creator; `CancelCompetition`, which
-  refunds every fee, is the way to end a competition early.
+  the creator and admins alike, since the ballots are not all in.
+  `CancelCompetition`, which refunds every fee, is the way to end one early.
 
 Settlement re-reads the competition under a row lock inside its transaction,
 so it is idempotent under a race as well as on retry: a settle that waited on

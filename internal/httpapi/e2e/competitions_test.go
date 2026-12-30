@@ -1028,9 +1028,8 @@ func TestCompetitionSettlementIsCreatorOrAdminOnly(t *testing.T) {
 	assertLedgerIntact(t)
 }
 
-// Settling at zero ballots returns the prize and the host's fee share to the
-// creator, so letting them settle the moment voting opened let them keep the
-// entry fees. Admins get no override either; cancel is the escape hatch.
+// Settling before voting closes would decide the result on part of the
+// ballots. Admins get no override either; cancel is the escape hatch.
 func TestCompetitionSettlementRefusedBeforeTheVotingDeadline(t *testing.T) {
 	reset(t)
 	id := openCompetition(t, alice, "Not over yet", tale(100), tale(10))
@@ -1065,14 +1064,9 @@ func TestCompetitionSettlementRefusedBeforeVoting(t *testing.T) {
 	assertBalance(t, escrowAccount(id), tale(100))
 }
 
-// Settlement builds one ledger transfer, and ledger_postings is keyed
-// (transfer_key, account_id). With no winner the same account is credited
-// twice in that transfer — the returned prize plus the host's cut of the entry
-// fees. Before the postings were merged, this aborted the transfer on a duplicate-key violation, after the phase had
-// already been committed as "settling" on a separate connection: settle then
-// re-entered the same failure forever and cancel refused the phase outright,
-// so the escrow was unreachable by any code path.
-func TestCompetitionSettlementWithFeesAndNoWinnerPaysTheHostOnce(t *testing.T) {
+// With no votes nobody was judged, so everything goes back: the prize to the
+// host and each fee to whoever paid it, with no share for host or platform.
+func TestCompetitionSettlementWithNoVotesRefundsEveryEntryFee(t *testing.T) {
 	reset(t)
 	id := openCompetition(t, alice, "Fees, nobody voted", tale(100), tale(10))
 	grantInitial(t, bob, carol)
@@ -1087,18 +1081,23 @@ func TestCompetitionSettlementWithFeesAndNoWinnerPaysTheHostOnce(t *testing.T) {
 		t.Fatalf("phase = %v, want settled", settled["phase"])
 	}
 
-	// No winner, so the 100 prize returns to alice; 20 in fees splits 2 to the
-	// treasury and 18 to alice as host. Both credits land on one account and
-	// must post as a single net line of 118.
-	assertBalance(t, userAccount(alice), tale(initialGrantTale-100+100+18))
-	assertBalance(t, userAccount(bob), tale(initialGrantTale-10))
-	assertBalance(t, userAccount(carol), tale(initialGrantTale-10))
-	assertBalance(t, platformAccount(), tale(2))
+	// Settling again must not refund again.
+	call(t, "POST", "/v1/competitions/"+id+"/settle", alice, nil).expect(http.StatusOK)
+
+	for _, uid := range []string{alice, bob, carol} {
+		assertBalance(t, userAccount(uid), tale(initialGrantTale))
+	}
+	assertBalance(t, platformAccount(), "0")
 	assertBalance(t, escrowAccount(id), "0")
+	var held int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM competition_contributions WHERE competition_id=$1::uuid AND state<>'refunded'`, id).Scan(&held); err != nil || held != 0 {
+		t.Errorf("%d fees not marked refunded, %v", held, err)
+	}
 	assertLedgerIntact(t)
 }
 
-// The host takes the fee share and gets the prize back when nobody wins, so a
+// The host takes a fee share, or the prize back when nobody wins, so a
 // host who could also enter or vote could steer the result toward themselves.
 func TestCompetitionCreatorCannotJoinOrVote(t *testing.T) {
 	reset(t)
