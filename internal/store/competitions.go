@@ -244,9 +244,9 @@ func (s *Store) transferTx(ctx context.Context, tx pgx.Tx, key, reason, competit
 	}
 	// ledger_postings is keyed (transfer_key, account_id), so an account that
 	// appears twice in one transfer aborts the whole insert with 23505. Merge
-	// here rather than in each caller: settlement legitimately credits one
-	// account from two sources (prize refund + host fee share when the creator
-	// is also the recipient), and that must post as a single net line.
+	// here rather than in each caller, so a caller may credit one account from
+	// two sources (a refunded prize and a refunded fee, say) and have it post as
+	// a single net line.
 	ps, e = mergePostings(ps)
 	if e != nil {
 		return e
@@ -588,7 +588,10 @@ func (s *Store) PublishCompetition(ctx context.Context, id, user string, admin b
 	}
 	return s.competition(ctx, id, user)
 }
-func (s *Store) DiscardCompetitionDraft(ctx context.Context, id, user string) error {
+func (s *Store) DiscardCompetitionDraft(ctx context.Context, id, user string, admin bool) error {
+	if !admin {
+		return ErrForbidden
+	}
 	return s.discardCompetitionDraft(ctx, s.db, id, user)
 }
 func (s *Store) discardCompetitionDraft(ctx context.Context, q execer, id, user string) error {
@@ -601,7 +604,15 @@ func (s *Store) discardCompetitionDraft(ctx context.Context, q execer, id, user 
 	}
 	return nil
 }
-func (s *Store) UpdateCompetition(ctx context.Context, id, user string, in CompetitionInput) (Competition, error) {
+
+// UpdateCompetition is the host's edit of a published competition. Hosting
+// is admin-only, so a host who has lost the admin claim loses this too.
+// Entrants join against the advertised dates, so the deadlines can only move
+// later.
+func (s *Store) UpdateCompetition(ctx context.Context, id, user string, admin bool, in CompetitionInput) (Competition, error) {
+	if !admin {
+		return Competition{}, ErrForbidden
+	}
 	c, e := s.competition(ctx, id, user)
 	if e != nil {
 		return c, e
@@ -650,14 +661,58 @@ func (s *Store) UpdateCompetition(ctx context.Context, id, user string, in Compe
 	if in.VotingDeadline != nil {
 		voting = in.VotingDeadline
 	}
+	// The editor's date fields hold whole minutes and it always sends all
+	// three, so a date in the stored one's minute is an unchanged date.
+	start = keepSameMinute(start, c.StartDate)
+	deadline = keepSameMinute(deadline, c.Deadline)
+	voting = keepSameMinute(voting, c.VotingDeadline)
 	if start == nil || deadline == nil || voting == nil || !start.Before(*deadline) || !deadline.Before(*voting) {
 		return c, ErrValidation
 	}
-	_, e = s.db.Exec(ctx, `UPDATE competitions SET title=$1,description=$2,category=$3,tags=$4,max_participants=$5,start_at=$6,deadline_at=$7,voting_deadline_at=$8,updated_at=now() WHERE id=$9`, title, desc, category, tags, max, start, deadline, voting, id)
+	if c.Phase == "open" && start != c.StartDate {
+		return c, sentinelErrf(ErrValidation, "the start date cannot change once a competition is open")
+	}
+	if earlier(deadline, c.Deadline) || earlier(voting, c.VotingDeadline) {
+		return c, sentinelErrf(ErrValidation, "a published competition's deadlines can only move later")
+	}
+	tx, e := s.db.Begin(ctx)
 	if e != nil {
 		return c, e
 	}
+	defer tx.Rollback(ctx)
+	// Guarded on the phase and dates it was read at, so a concurrent sweep or
+	// edit cannot slip a change past the checks above.
+	cmd, e := tx.Exec(ctx, `UPDATE competitions SET title=$1,description=$2,category=$3,tags=$4,max_participants=$5,start_at=$6,deadline_at=$7,voting_deadline_at=$8,updated_at=now()
+		WHERE id=$9 AND phase=$10 AND deadline_at IS NOT DISTINCT FROM $11 AND voting_deadline_at IS NOT DISTINCT FROM $12`,
+		title, desc, category, tags, max, start, deadline, voting, id, c.Phase, c.Deadline, c.VotingDeadline)
+	if e != nil {
+		return c, e
+	}
+	if cmd.RowsAffected() == 0 {
+		return c, ErrConflict
+	}
+	if e = writeAdminAudit(ctx, tx, user, "competition.update", id, map[string]any{
+		"phase": c.Phase, "startDate": start, "deadline": deadline, "votingDeadline": voting,
+	}); e != nil {
+		return c, e
+	}
+	if e = tx.Commit(ctx); e != nil {
+		return c, e
+	}
 	return s.competition(ctx, id, user)
+}
+
+// keepSameMinute returns cur itself when next falls in the same minute.
+func keepSameMinute(next, cur *time.Time) *time.Time {
+	if next != nil && cur != nil && next.Truncate(time.Minute).Equal(cur.Truncate(time.Minute)) {
+		return cur
+	}
+	return next
+}
+
+// earlier reports whether next moves an existing time earlier.
+func earlier(next, cur *time.Time) bool {
+	return cur != nil && next != nil && next.Before(*cur)
 }
 func (s *Store) JoinCompetition(ctx context.Context, id, user string) error {
 	tx, e := s.db.Begin(ctx)
@@ -675,7 +730,7 @@ func (s *Store) JoinCompetition(ctx context.Context, id, user string) error {
 	if e != nil {
 		return e
 	}
-	// The host keeps the fee share and gets the prize back with no winner, so
+	// The host takes a fee share, or the prize back with no winner, so
 	// they may neither enter nor vote; joining is the gate for both.
 	if user == creator {
 		return ErrForbidden
@@ -846,8 +901,27 @@ func (s *Store) WithdrawCompetitionSubmission(ctx context.Context, id, user stri
 	}
 	return tx.Commit(ctx)
 }
+
+// CancelCompetition is the host's own cancel. Hosting is admin-only, so it
+// needs a current admin claim as well as being the creator; another admin
+// cancels from the admin page, which requires a reason. Once voting has
+// closed the result is decided, so a host cancel is refused.
 func (s *Store) CancelCompetition(ctx context.Context, id, user string, admin bool, reason string) (Competition, error) {
-	return s.cancelCompetition(ctx, id, user, admin, reason, nil)
+	if !admin {
+		return Competition{}, ErrForbidden
+	}
+	reason = strings.TrimSpace(reason)
+	if len(reason) > 500 {
+		return Competition{}, ErrValidation
+	}
+	return s.cancelCompetition(ctx, id, user, false, reason, func(ctx context.Context, tx pgx.Tx, c Competition) error {
+		if c.VotingDeadline != nil && !time.Now().Before(*c.VotingDeadline) {
+			return sentinelErrf(ErrValidation, "voting has closed, so this competition can no longer be cancelled")
+		}
+		return writeAdminAudit(ctx, tx, user, "competition.host_cancel", c.ID, map[string]any{
+			"phase": c.Phase, "reason": reason,
+		})
+	})
 }
 
 // CancelAdminCompetition is CancelCompetition from the admin page. A reason is
@@ -895,40 +969,11 @@ func (s *Store) cancelCompetition(ctx context.Context, id, user string, admin bo
 	if c.Phase == "cancelled" {
 		return s.competition(ctx, id, user)
 	}
-	posts := map[string]*big.Int{account(c.CreatorID): new(big.Int)}
-	rows, e := tx.Query(ctx, `SELECT user_id,amount::text FROM competition_contributions WHERE competition_id=$1 AND state='held'`, id)
+	ps, e := refundPostings(ctx, tx, c)
 	if e != nil {
 		return c, e
 	}
-	for rows.Next() {
-		var u, a string
-		if e = rows.Scan(&u, &a); e != nil {
-			rows.Close()
-			return c, e
-		}
-		n, _ := new(big.Int).SetString(a, 10)
-		if posts[account(u)] == nil {
-			posts[account(u)] = new(big.Int)
-		}
-		posts[account(u)].Add(posts[account(u)], n)
-	}
-	rows.Close()
-	if e = rows.Err(); e != nil {
-		return c, e
-	}
-	seed, _ := new(big.Int).SetString(c.PrizePool.Amount, 10)
-	posts[account(c.CreatorID)].Add(posts[account(c.CreatorID)], seed)
-	total := new(big.Int)
-	for _, n := range posts {
-		total.Add(total, n)
-	}
-	ps := []posting{{escrow(id), new(big.Int).Neg(total).String()}}
-	for a, n := range posts {
-		if n.Sign() > 0 {
-			ps = append(ps, posting{a, n.String()})
-		}
-	}
-	if total.Sign() > 0 {
+	if len(ps) > 1 {
 		if e = s.transferTx(ctx, tx, "escrow:refund:competition:"+id, "escrow:refund", id, ps); e != nil {
 			return c, e
 		}
@@ -936,7 +981,7 @@ func (s *Store) cancelCompetition(ctx context.Context, id, user string, admin bo
 	if _, e = tx.Exec(ctx, `UPDATE competitions SET phase='cancelled',entry_fees_held=0,cancellation_reason=$1,updated_at=now() WHERE id=$2`, reason, id); e != nil {
 		return c, e
 	}
-	if _, e = tx.Exec(ctx, `UPDATE competition_contributions SET state='refunded',updated_at=now() WHERE competition_id=$1 AND state='held'`, id); e != nil {
+	if e = markFeesRefunded(ctx, tx, id); e != nil {
 		return c, e
 	}
 	if before != nil {
@@ -948,6 +993,43 @@ func (s *Store) cancelCompetition(ctx context.Context, id, user string, admin bo
 		return c, e
 	}
 	return s.competition(ctx, id, user)
+}
+
+// refundPostings empties a competition's escrow back to where it came from:
+// the prize to the host and every held entry fee to whoever paid it. The
+// caller holds the competition's row lock.
+func refundPostings(ctx context.Context, tx pgx.Tx, c Competition) ([]posting, error) {
+	total, ok := new(big.Int).SetString(c.PrizePool.Amount, 10)
+	if !ok {
+		return nil, fmt.Errorf("competition %s has a malformed prize", c.ID)
+	}
+	ps := []posting{}
+	if total.Sign() > 0 {
+		ps = append(ps, posting{account(c.CreatorID), total.String()})
+	}
+	rows, e := tx.Query(ctx, `SELECT user_id,amount::text FROM competition_contributions WHERE competition_id=$1 AND state='held'`, c.ID)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var u, a string
+		if e = rows.Scan(&u, &a); e != nil {
+			return nil, e
+		}
+		n, ok := new(big.Int).SetString(a, 10)
+		if !ok {
+			return nil, fmt.Errorf("competition %s holds a malformed entry fee", c.ID)
+		}
+		total.Add(total, n)
+		ps = append(ps, posting{account(u), a})
+	}
+	return append(ps, posting{escrow(c.ID), new(big.Int).Neg(total).String()}), rows.Err()
+}
+
+func markFeesRefunded(ctx context.Context, tx pgx.Tx, id string) error {
+	_, e := tx.Exec(ctx, `UPDATE competition_contributions SET state='refunded',updated_at=now() WHERE competition_id=$1 AND state='held'`, id)
+	return e
 }
 
 // ListSubmissions is the external read, and a submission list is a membership
@@ -1314,8 +1396,8 @@ func (s *Store) settleCompetition(ctx context.Context, id, user string, admin bo
 	if c.Phase != "voting" && c.Phase != "settling" {
 		return c, ErrValidation
 	}
-	// Nobody, admin included, may settle while voting is still open: an early
-	// settle at zero ballots hands the host the prize and their fee share.
+	// Nobody, admin included, may settle while voting is still open: it would
+	// decide the result on part of the ballots.
 	if open {
 		return c, ErrValidation
 	}
@@ -1352,23 +1434,30 @@ func (s *Store) settleCompetition(ctx context.Context, id, user string, admin bo
 	if len(subs) > 0 && votes[subs[0].UserID] > 0 {
 		winner = subs[0].UserID
 	}
-	post := []posting{{escrow(id), "-" + c.PrizePool.Amount}}
+	var post []posting
 	if winner == "" {
-		post = append(post, posting{account(c.CreatorID), c.PrizePool.Amount})
-	} else {
-		post = append(post, posting{account(winner), c.PrizePool.Amount})
-	}
-	fees, _ := new(big.Int).SetString(c.EntryFeesHeld, 10)
-	if fees != nil && fees.Sign() > 0 {
-		platform := new(big.Int).Div(new(big.Int).Mul(fees, big.NewInt(int64(c.FeeBps))), big.NewInt(10000))
-		host := new(big.Int).Sub(fees, platform)
-		prize, _ := new(big.Int).SetString(c.PrizePool.Amount, 10)
-		post[0].delta = new(big.Int).Neg(new(big.Int).Add(prize, fees)).String()
-		if platform.Sign() > 0 {
-			post = append(post, posting{"platform:treasury", platform.String()})
+		// Nobody was judged, so nobody pays for it: entrants get their fees
+		// back and the platform takes no share, as when a contest is cancelled.
+		if post, e = refundPostings(ctx, tx, c); e != nil {
+			return c, e
 		}
-		if host.Sign() > 0 {
-			post = append(post, posting{account(c.CreatorID), host.String()})
+		if e = markFeesRefunded(ctx, tx, id); e != nil {
+			return c, e
+		}
+	} else {
+		post = []posting{{escrow(id), "-" + c.PrizePool.Amount}, {account(winner), c.PrizePool.Amount}}
+		fees, _ := new(big.Int).SetString(c.EntryFeesHeld, 10)
+		if fees != nil && fees.Sign() > 0 {
+			platform := new(big.Int).Div(new(big.Int).Mul(fees, big.NewInt(int64(c.FeeBps))), big.NewInt(10000))
+			host := new(big.Int).Sub(fees, platform)
+			prize, _ := new(big.Int).SetString(c.PrizePool.Amount, 10)
+			post[0].delta = new(big.Int).Neg(new(big.Int).Add(prize, fees)).String()
+			if platform.Sign() > 0 {
+				post = append(post, posting{"platform:treasury", platform.String()})
+			}
+			if host.Sign() > 0 {
+				post = append(post, posting{account(c.CreatorID), host.String()})
+			}
 		}
 	}
 	if e = s.transferTx(ctx, tx, "escrow:release:"+id, "escrow:release", id, post); e != nil {

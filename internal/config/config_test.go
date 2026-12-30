@@ -120,3 +120,44 @@ func TestMigrateOnStart(t *testing.T) {
 		t.Fatal(`Load() accepted MIGRATE_ON_START="no"`)
 	}
 }
+
+func TestCloudRunServiceMustNameProduction(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://example")
+	t.Setenv("FIREBASE_PROJECT_ID", "proj")
+	t.Setenv("K_SERVICE", "novelsync-story-data")
+	for _, mode := range []string{"", "dev"} {
+		t.Setenv("AUTH_MODE", mode)
+		if _, err := Load(); err == nil {
+			t.Errorf("Load() accepted AUTH_MODE=%q on a Cloud Run service", mode)
+		}
+	}
+	t.Setenv("AUTH_MODE", "production")
+	if c, err := Load(); err != nil || c.AuthMode != "production" {
+		t.Fatalf("Load() = %#v, %v", c, err)
+	}
+}
+
+// Migrating on start skips the check that the role cannot run DDL, so outside
+// a local stack it is neither the default nor allowed.
+func TestDeployedProcessesDoNotMigrateOnStart(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"service":       {"K_SERVICE": "novelsync-story-data", "AUTH_MODE": "production"},
+		"job":           {"CLOUD_RUN_JOB": "novelsync-story-data-sync-recs"},
+		"production vm": {"AUTH_MODE": "production"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("DATABASE_URL", "postgres://example")
+			t.Setenv("FIREBASE_PROJECT_ID", "proj")
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			if c, err := Load(); err != nil || c.MigrateOnStart {
+				t.Fatalf("default: MigrateOnStart = %v, %v; want false", c.MigrateOnStart, err)
+			}
+			t.Setenv("MIGRATE_ON_START", "true")
+			if _, err := Load(); err == nil {
+				t.Fatal("Load() accepted MIGRATE_ON_START=true")
+			}
+		})
+	}
+}

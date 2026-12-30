@@ -504,6 +504,9 @@ func (s *Store) GetChapter(ctx context.Context, storyID, id, caller string) (Cha
 	return chapter, err
 }
 func (s *Store) PutChapterSummary(ctx context.Context, storyID, id, owner string, sourceRevision int64, in ChapterSummaryInput) (Chapter, error) {
+	if !validText(in.Summary, maxChapterSummaryChars) {
+		return Chapter{}, sentinelErrf(ErrValidation, "a chapter summary can hold at most %d characters", maxChapterSummaryChars)
+	}
 	if err := s.owner(ctx, storyID, owner); err != nil {
 		return Chapter{}, err
 	}
@@ -530,9 +533,21 @@ func (s *Store) PutChapterSummary(ctx context.Context, storyID, id, owner string
 	return s.GetChapter(ctx, storyID, id, owner)
 }
 
-func (s *Store) CreateChapter(ctx context.Context, storyID, owner string, in ChapterInput) (Chapter, error) {
+// validChapterText bounds a chapter by words and by characters: markup and
+// text without spaces count for few or no words.
+func validChapterText(in ChapterInput) error {
 	if wordCount(in.Content) > wordLimit {
-		return Chapter{}, limitErrf("a chapter can hold at most %d words; split this into another chapter to keep writing", wordLimit)
+		return limitErrf("a chapter can hold at most %d words; split this into another chapter to keep writing", wordLimit)
+	}
+	if !validText(in.Content, maxChapterContentChars) {
+		return limitErrf("a chapter can hold at most %d characters, including its formatting; split this into another chapter to keep writing", maxChapterContentChars)
+	}
+	return nil
+}
+
+func (s *Store) CreateChapter(ctx context.Context, storyID, owner string, in ChapterInput) (Chapter, error) {
+	if err := validChapterText(in); err != nil {
+		return Chapter{}, err
 	}
 	id := uuid.New()
 	words := wordCount(in.Content)
@@ -571,6 +586,9 @@ func (s *Store) CreateChapter(ctx context.Context, storyID, owner string, in Cha
 	if err = touchStory(ctx, tx, storyID, false); err != nil {
 		return Chapter{}, err
 	}
+	if err = chapterBudget.within(ctx, tx, storyID); err != nil {
+		return Chapter{}, err
+	}
 	if err = tx.Commit(ctx); err != nil {
 		return Chapter{}, err
 	}
@@ -578,8 +596,8 @@ func (s *Store) CreateChapter(ctx context.Context, storyID, owner string, in Cha
 }
 
 func (s *Store) UpdateChapter(ctx context.Context, storyID, id, owner string, rev int64, in ChapterInput) (Chapter, error) {
-	if wordCount(in.Content) > wordLimit {
-		return Chapter{}, limitErrf("a chapter can hold at most %d words; split this into another chapter to keep writing", wordLimit)
+	if err := validChapterText(in); err != nil {
+		return Chapter{}, err
 	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -602,6 +620,9 @@ func (s *Store) UpdateChapter(ctx context.Context, storyID, id, owner string, re
 		return Chapter{}, err
 	}
 	if err = touchStory(ctx, tx, storyID, chapter.PublishedAt != nil); err != nil {
+		return Chapter{}, err
+	}
+	if err = chapterBudget.within(ctx, tx, storyID); err != nil {
 		return Chapter{}, err
 	}
 	if err = tx.Commit(ctx); err != nil {

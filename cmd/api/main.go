@@ -65,6 +65,9 @@ func main() {
 		log.Fatal(err)
 	}
 	poolCfg.MaxConns = maxConns
+	if len(os.Args) < 2 && !store.ServingLimits(poolCfg) {
+		slog.Warn("DATABASE_URL is a pooled host; statement and lock timeouts are off")
+	}
 	db, err := pgxpool.NewWithConfig(connectCtx, poolCfg)
 	if err != nil {
 		log.Fatal(err)

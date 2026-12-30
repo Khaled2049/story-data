@@ -128,17 +128,37 @@ func (s *Store) ListCharacters(ctx context.Context, storyID, uid string) ([]Char
 	}
 	defer rows.Close()
 	out := []Character{}
+	at := map[string]int{}
 	for rows.Next() {
 		x, e := scanCharacter(rows)
 		if e != nil {
 			return nil, e
 		}
-		if e = s.hydrateRelationships(ctx, &x); e != nil {
-			return nil, e
-		}
+		at[x.ID] = len(out)
 		out = append(out, x)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil || len(out) == 0 {
+		return out, err
+	}
+	// The first result set is finished, so its connection is back in the pool
+	// before this takes one.
+	rs, err := s.db.Query(ctx, `SELECT r.character_id,r.related_character_id,o.name,r.relationship_type,COALESCE(r.description,'') FROM character_relationships r JOIN characters c ON c.id=r.character_id JOIN characters o ON o.id=r.related_character_id WHERE c.story_id=$1 ORDER BY o.name`, storyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rs.Close()
+	for rs.Next() {
+		var id uuid.UUID
+		var r Relationship
+		if err = rs.Scan(&id, &r.CharacterID, &r.Name, &r.Type, &r.Description); err != nil {
+			return nil, err
+		}
+		// A character added between the two reads is not in the list.
+		if i, ok := at[id.String()]; ok {
+			out[i].Relationships = append(out[i].Relationships, r)
+		}
+	}
+	return out, rs.Err()
 }
 func scanCharacter(row pgx.Row) (Character, error) {
 	var x Character
@@ -206,14 +226,14 @@ func (s *Store) CreateCharacter(ctx context.Context, storyID, uid string, in Cha
 	if e := s.owner(ctx, storyID, uid); e != nil {
 		return Character{}, e
 	}
-	if e := s.entityRoom(ctx, "characters", storyID); e != nil {
-		return Character{}, e
-	}
 	tx, e := s.db.Begin(ctx)
 	if e != nil {
 		return Character{}, e
 	}
 	defer tx.Rollback(ctx)
+	if e = lockOwnedStory(ctx, tx, storyID, uid); e != nil {
+		return Character{}, e
+	}
 	id := uuid.New()
 	x, e := scanCharacter(tx.QueryRow(ctx, `INSERT INTO characters(id,story_id,name,age,art_url,soul,personality,voice,backstory,affiliations,notes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id,story_id,name,age,COALESCE(art_url,''),COALESCE(soul,''),COALESCE(personality,''),COALESCE(voice,''),COALESCE(backstory,''),COALESCE(affiliations,''),COALESCE(notes,''),revision`, id, storyID, in.Name, in.Age, emptyToNull(in.ArtURL), emptyToNull(in.Soul), emptyToNull(in.Personality), emptyToNull(in.Voice), emptyToNull(in.Backstory), emptyToNull(in.Affiliations), emptyToNull(in.Notes)))
 	if e != nil {
@@ -223,6 +243,9 @@ func (s *Store) CreateCharacter(ctx context.Context, storyID, uid string, in Cha
 		return Character{}, e
 	}
 	if e = s.outbox(ctx, tx, "character", x.ID, storyID, "upsert", x.Revision); e != nil {
+		return Character{}, e
+	}
+	if e = characterBudget.within(ctx, tx, storyID); e != nil {
 		return Character{}, e
 	}
 	if e = tx.Commit(ctx); e != nil {
@@ -242,6 +265,9 @@ func (s *Store) UpdateCharacter(ctx context.Context, storyID, id, uid string, re
 		return Character{}, e
 	}
 	defer tx.Rollback(ctx)
+	if e = lockOwnedStory(ctx, tx, storyID, uid); e != nil {
+		return Character{}, e
+	}
 	x, e := scanCharacter(tx.QueryRow(ctx, `UPDATE characters SET name=$1,age=$2,art_url=$3,soul=$4,personality=$5,voice=$6,backstory=$7,affiliations=$8,notes=$9,revision=revision+1,updated_at=now() WHERE id=$10 AND story_id=$11 AND revision=$12 RETURNING id,story_id,name,age,COALESCE(art_url,''),COALESCE(soul,''),COALESCE(personality,''),COALESCE(voice,''),COALESCE(backstory,''),COALESCE(affiliations,''),COALESCE(notes,''),revision`, in.Name, in.Age, emptyToNull(in.ArtURL), emptyToNull(in.Soul), emptyToNull(in.Personality), emptyToNull(in.Voice), emptyToNull(in.Backstory), emptyToNull(in.Affiliations), emptyToNull(in.Notes), id, storyID, rev))
 	if errors.Is(e, pgx.ErrNoRows) {
 		return Character{}, s.classifyWorldWrite(ctx, "characters", storyID, id, uid)
@@ -253,6 +279,9 @@ func (s *Store) UpdateCharacter(ctx context.Context, storyID, id, uid string, re
 		return Character{}, e
 	}
 	if e = s.outbox(ctx, tx, "character", id, storyID, "upsert", x.Revision); e != nil {
+		return Character{}, e
+	}
+	if e = characterBudget.within(ctx, tx, storyID); e != nil {
 		return Character{}, e
 	}
 	if e = tx.Commit(ctx); e != nil {
@@ -308,15 +337,26 @@ func (s *Store) CreatePlace(ctx context.Context, storyID, uid string, in PlaceIn
 	if e := s.owner(ctx, storyID, uid); e != nil {
 		return Place{}, e
 	}
-	if e := s.entityRoom(ctx, "places", storyID); e != nil {
-		return Place{}, e
-	}
 	id := uuid.New()
-	x, e := scanPlace(s.db.QueryRow(ctx, `INSERT INTO places(id,story_id,name,image_url,description,atmosphere,geography,history,significance,notes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id,story_id,name,COALESCE(image_url,''),COALESCE(description,''),COALESCE(atmosphere,''),COALESCE(geography,''),COALESCE(history,''),COALESCE(significance,''),COALESCE(notes,''),revision`, id, storyID, in.Name, emptyToNull(in.ImageURL), emptyToNull(in.Description), emptyToNull(in.Atmosphere), emptyToNull(in.Geography), emptyToNull(in.History), emptyToNull(in.Significance), emptyToNull(in.Notes)))
+	tx, e := s.db.Begin(ctx)
 	if e != nil {
 		return Place{}, e
 	}
-	return x, s.writeOutbox(ctx, "place", x.ID, storyID, "upsert", x.Revision)
+	defer tx.Rollback(ctx)
+	if e = lockOwnedStory(ctx, tx, storyID, uid); e != nil {
+		return Place{}, e
+	}
+	x, e := scanPlace(tx.QueryRow(ctx, `INSERT INTO places(id,story_id,name,image_url,description,atmosphere,geography,history,significance,notes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id,story_id,name,COALESCE(image_url,''),COALESCE(description,''),COALESCE(atmosphere,''),COALESCE(geography,''),COALESCE(history,''),COALESCE(significance,''),COALESCE(notes,''),revision`, id, storyID, in.Name, emptyToNull(in.ImageURL), emptyToNull(in.Description), emptyToNull(in.Atmosphere), emptyToNull(in.Geography), emptyToNull(in.History), emptyToNull(in.Significance), emptyToNull(in.Notes)))
+	if e != nil {
+		return Place{}, e
+	}
+	if e = placeBudget.within(ctx, tx, storyID); e != nil {
+		return Place{}, e
+	}
+	if e = s.outbox(ctx, tx, "place", x.ID, storyID, "upsert", x.Revision); e != nil {
+		return Place{}, e
+	}
+	return x, tx.Commit(ctx)
 }
 func (s *Store) UpdatePlace(ctx context.Context, storyID, id, uid string, rev int64, in PlaceInput) (Place, error) {
 	if !validPlaceInput(in) {
@@ -325,14 +365,28 @@ func (s *Store) UpdatePlace(ctx context.Context, storyID, id, uid string, rev in
 	if e := s.owner(ctx, storyID, uid); e != nil {
 		return Place{}, e
 	}
-	x, e := scanPlace(s.db.QueryRow(ctx, `UPDATE places SET name=$1,image_url=$2,description=$3,atmosphere=$4,geography=$5,history=$6,significance=$7,notes=$8,revision=revision+1,updated_at=now() WHERE id=$9 AND story_id=$10 AND revision=$11 RETURNING id,story_id,name,COALESCE(image_url,''),COALESCE(description,''),COALESCE(atmosphere,''),COALESCE(geography,''),COALESCE(history,''),COALESCE(significance,''),COALESCE(notes,''),revision`, in.Name, emptyToNull(in.ImageURL), emptyToNull(in.Description), emptyToNull(in.Atmosphere), emptyToNull(in.Geography), emptyToNull(in.History), emptyToNull(in.Significance), emptyToNull(in.Notes), id, storyID, rev))
+	tx, e := s.db.Begin(ctx)
+	if e != nil {
+		return Place{}, e
+	}
+	defer tx.Rollback(ctx)
+	if e = lockOwnedStory(ctx, tx, storyID, uid); e != nil {
+		return Place{}, e
+	}
+	x, e := scanPlace(tx.QueryRow(ctx, `UPDATE places SET name=$1,image_url=$2,description=$3,atmosphere=$4,geography=$5,history=$6,significance=$7,notes=$8,revision=revision+1,updated_at=now() WHERE id=$9 AND story_id=$10 AND revision=$11 RETURNING id,story_id,name,COALESCE(image_url,''),COALESCE(description,''),COALESCE(atmosphere,''),COALESCE(geography,''),COALESCE(history,''),COALESCE(significance,''),COALESCE(notes,''),revision`, in.Name, emptyToNull(in.ImageURL), emptyToNull(in.Description), emptyToNull(in.Atmosphere), emptyToNull(in.Geography), emptyToNull(in.History), emptyToNull(in.Significance), emptyToNull(in.Notes), id, storyID, rev))
 	if errors.Is(e, pgx.ErrNoRows) {
 		return Place{}, s.classifyWorldWrite(ctx, "places", storyID, id, uid)
 	}
 	if e != nil {
 		return Place{}, e
 	}
-	return x, s.writeOutbox(ctx, "place", id, storyID, "upsert", x.Revision)
+	if e = placeBudget.within(ctx, tx, storyID); e != nil {
+		return Place{}, e
+	}
+	if e = s.outbox(ctx, tx, "place", x.ID, storyID, "upsert", x.Revision); e != nil {
+		return Place{}, e
+	}
+	return x, tx.Commit(ctx)
 }
 func (s *Store) DeletePlace(ctx context.Context, storyID, id, uid string, rev int64) error {
 	return s.deleteWorld(ctx, "places", storyID, id, uid, rev, "place")
@@ -341,17 +395,6 @@ func (s *Store) DeletePlace(ctx context.Context, storyID, id, uid string, rev in
 func (s *Store) outbox(ctx context.Context, tx pgx.Tx, typ, id, storyID, op string, rev int64) error {
 	_, e := tx.Exec(ctx, `INSERT INTO indexing_outbox(id,aggregate_type,aggregate_id,story_id,operation,revision) VALUES($1,$2,$3,$4,$5,$6)`, uuid.New(), typ, id, storyID, op, rev)
 	return e
-}
-func (s *Store) writeOutbox(ctx context.Context, typ, id, storyID, op string, rev int64) error {
-	tx, e := s.db.Begin(ctx)
-	if e != nil {
-		return e
-	}
-	defer tx.Rollback(ctx)
-	if e = s.outbox(ctx, tx, typ, id, storyID, op, rev); e != nil {
-		return e
-	}
-	return tx.Commit(ctx)
 }
 func (s *Store) classifyWorldWrite(ctx context.Context, table, storyID, id, uid string) error {
 	if e := s.owner(ctx, storyID, uid); e != nil {
@@ -423,27 +466,55 @@ func (s *Store) ListPlots(ctx context.Context, storyID, uid string) ([]PlotLine,
 		if e = rows.Scan(&x.ID, &x.Name, &x.Description, &x.Revision); e != nil {
 			return nil, e
 		}
-		if x.Events, e = s.events(ctx, storyID, x.ID); e != nil {
-			return nil, e
-		}
 		out = append(out, x)
 	}
-	return out, rows.Err()
-}
-func (s *Store) events(ctx context.Context, storyID, lineID string) ([]PlotEvent, error) {
-	rows, e := s.db.Query(ctx, `SELECT e.id,e.name,e.content,e.location_id,e.pacing,e.story_beat,COALESCE(e.emotional_tone,''),e.position,e.chapter_id,e.chapter_position,e.status,COALESCE(e.notes,''),e.revision FROM plot_events e JOIN plot_lines l ON l.id=e.plot_line_id WHERE e.plot_line_id=$1 AND l.story_id=$2 ORDER BY e.position`, lineID, storyID)
+	if e = rows.Err(); e != nil || len(out) == 0 {
+		return out, e
+	}
+	byLine, e := s.eventsByLine(ctx, storyID, nil)
 	if e != nil {
 		return nil, e
 	}
-	out := []PlotEvent{}
-	ids := []string{}
-	at := map[string]int{}
+	for i := range out {
+		if out[i].Events = byLine[out[i].ID]; out[i].Events == nil {
+			out[i].Events = []PlotEvent{}
+		}
+	}
+	return out, nil
+}
+func (s *Store) events(ctx context.Context, storyID, lineID string) ([]PlotEvent, error) {
+	byLine, e := s.eventsByLine(ctx, storyID, &lineID)
+	if e != nil {
+		return nil, e
+	}
+	if x := byLine[lineID]; x != nil {
+		return x, nil
+	}
+	return []PlotEvent{}, nil
+}
+
+// eventsByLine reads the events of one plot line, or of every line in the
+// story when lineID is nil, in two queries either way.
+func (s *Store) eventsByLine(ctx context.Context, storyID string, lineID *string) (map[string][]PlotEvent, error) {
+	const from = ` FROM plot_events e JOIN plot_lines l ON l.id=e.plot_line_id`
+	const where = ` WHERE l.story_id=$1 AND ($2::uuid IS NULL OR l.id=$2)`
+	rows, e := s.db.Query(ctx, `SELECT e.plot_line_id,e.id,e.name,e.content,e.location_id,e.pacing,e.story_beat,COALESCE(e.emotional_tone,''),e.position,e.chapter_id,e.chapter_position,e.status,COALESCE(e.notes,''),e.revision`+from+where+` ORDER BY e.position`, storyID, lineID)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	out := map[string][]PlotEvent{}
+	type place struct {
+		line string
+		i    int
+	}
+	at := map[string]place{}
 	for rows.Next() {
 		var x PlotEvent
+		var line uuid.UUID
 		var lid, cid *uuid.UUID
 		var pos float64
-		if e = rows.Scan(&x.ID, &x.Name, &x.Content, &lid, &x.Pacing, &x.StoryBeat, &x.EmotionalTone, &pos, &cid, &x.ChapterPos, &x.Status, &x.Notes, &x.Revision); e != nil {
-			rows.Close()
+		if e = rows.Scan(&line, &x.ID, &x.Name, &x.Content, &lid, &x.Pacing, &x.StoryBeat, &x.EmotionalTone, &pos, &cid, &x.ChapterPos, &x.Status, &x.Notes, &x.Revision); e != nil {
 			return nil, e
 		}
 		if lid != nil {
@@ -456,35 +527,29 @@ func (s *Store) events(ctx context.Context, storyID, lineID string) ([]PlotEvent
 		}
 		x.OrderIndex = int(pos)
 		x.CharacterIDs = []string{}
-		at[x.ID] = len(out)
-		ids = append(ids, x.ID)
-		out = append(out, x)
+		at[x.ID] = place{line.String(), len(out[line.String()])}
+		out[line.String()] = append(out[line.String()], x)
 	}
-	rows.Close()
-	if e = rows.Err(); e != nil || len(ids) == 0 {
+	if e = rows.Err(); e != nil || len(at) == 0 {
 		return out, e
 	}
-
-	// One query per plot line rather than one per event.
-	cr, e := s.db.Query(ctx, `SELECT plot_event_id,character_id FROM plot_event_characters WHERE plot_event_id=ANY($1::uuid[])`, ids)
+	cr, e := s.db.Query(ctx, `SELECT pc.plot_event_id,pc.character_id`+from+` JOIN plot_event_characters pc ON pc.plot_event_id=e.id`+where, storyID, lineID)
 	if e != nil {
 		return nil, e
 	}
+	defer cr.Close()
 	for cr.Next() {
 		var eventID, characterID uuid.UUID
 		if e = cr.Scan(&eventID, &characterID); e != nil {
-			cr.Close()
 			return nil, e
 		}
-		x := &out[at[eventID.String()]]
-		x.CharacterIDs = append(x.CharacterIDs, characterID.String())
+		// An event added between the two reads is not in the list.
+		if p, ok := at[eventID.String()]; ok {
+			x := &out[p.line][p.i]
+			x.CharacterIDs = append(x.CharacterIDs, characterID.String())
+		}
 	}
-	cr.Close()
-	if e = cr.Err(); e != nil {
-		return nil, e
-	}
-
-	return out, nil
+	return out, cr.Err()
 }
 func (s *Store) CreatePlot(ctx context.Context, storyID, uid string, in PlotLineInput) (PlotLine, error) {
 	if !validPlotLineInput(in) {
@@ -493,14 +558,25 @@ func (s *Store) CreatePlot(ctx context.Context, storyID, uid string, in PlotLine
 	if e := s.owner(ctx, storyID, uid); e != nil {
 		return PlotLine{}, e
 	}
-	if e := s.entityRoom(ctx, "plot_lines", storyID); e != nil {
+	id := uuid.New()
+	tx, e := s.db.Begin(ctx)
+	if e != nil {
 		return PlotLine{}, e
 	}
-	id := uuid.New()
+	defer tx.Rollback(ctx)
+	if e = lockOwnedStory(ctx, tx, storyID, uid); e != nil {
+		return PlotLine{}, e
+	}
 	var x PlotLine
-	e := s.db.QueryRow(ctx, `INSERT INTO plot_lines(id,story_id,name,description) VALUES($1,$2,$3,$4) RETURNING id,name,description,revision`, id, storyID, in.Name, in.Description).Scan(&x.ID, &x.Name, &x.Description, &x.Revision)
+	e = tx.QueryRow(ctx, `INSERT INTO plot_lines(id,story_id,name,description) VALUES($1,$2,$3,$4) RETURNING id,name,description,revision`, id, storyID, in.Name, in.Description).Scan(&x.ID, &x.Name, &x.Description, &x.Revision)
+	if e != nil {
+		return PlotLine{}, e
+	}
 	x.Events = []PlotEvent{}
-	return x, e
+	if e = plotBudget.within(ctx, tx, storyID); e != nil {
+		return PlotLine{}, e
+	}
+	return x, tx.Commit(ctx)
 }
 func (s *Store) UpdatePlot(ctx context.Context, storyID, id, uid string, rev int64, in PlotLineInput) (PlotLine, error) {
 	if !validPlotLineInput(in) {
@@ -509,14 +585,29 @@ func (s *Store) UpdatePlot(ctx context.Context, storyID, id, uid string, rev int
 	if e := s.owner(ctx, storyID, uid); e != nil {
 		return PlotLine{}, e
 	}
+	tx, e := s.db.Begin(ctx)
+	if e != nil {
+		return PlotLine{}, e
+	}
+	defer tx.Rollback(ctx)
+	if e = lockOwnedStory(ctx, tx, storyID, uid); e != nil {
+		return PlotLine{}, e
+	}
 	var x PlotLine
-	e := s.db.QueryRow(ctx, `UPDATE plot_lines SET name=$1,description=$2,revision=revision+1,updated_at=now() WHERE id=$3 AND story_id=$4 AND revision=$5 RETURNING id,name,description,revision`, in.Name, in.Description, id, storyID, rev).Scan(&x.ID, &x.Name, &x.Description, &x.Revision)
+	e = tx.QueryRow(ctx, `UPDATE plot_lines SET name=$1,description=$2,revision=revision+1,updated_at=now() WHERE id=$3 AND story_id=$4 AND revision=$5 RETURNING id,name,description,revision`, in.Name, in.Description, id, storyID, rev).Scan(&x.ID, &x.Name, &x.Description, &x.Revision)
 	if errors.Is(e, pgx.ErrNoRows) {
 		return x, s.classifyWorldWrite(ctx, "plot_lines", storyID, id, uid)
 	}
-	if e == nil {
-		x.Events, _ = s.events(ctx, storyID, id)
+	if e != nil {
+		return PlotLine{}, e
 	}
+	if e = plotBudget.within(ctx, tx, storyID); e != nil {
+		return PlotLine{}, e
+	}
+	if e = tx.Commit(ctx); e != nil {
+		return PlotLine{}, e
+	}
+	x.Events, e = s.events(ctx, storyID, id)
 	return x, e
 }
 func (s *Store) DeletePlot(ctx context.Context, storyID, id, uid string, rev int64) error {
@@ -560,23 +651,6 @@ func (s *Store) DeletePlot(ctx context.Context, storyID, id, uid string, rev int
 		}
 	}
 	return tx.Commit(ctx)
-}
-
-// entityRoom caps how many worldbuilding records one story may hold, the same
-// job chapterLimit does for chapters. Unlike those it is checked before the
-// insert rather than inside it: these tables have no counter to race on, and a
-// caller who wins a race to record 201 characters has not achieved anything
-// the ceiling exists to prevent.
-func (s *Store) entityRoom(ctx context.Context, table, storyID string) error {
-	var n int
-	// table is a package-level literal at every call site, never caller input.
-	if e := s.db.QueryRow(ctx, `SELECT count(*) FROM `+table+` WHERE story_id=$1`, storyID).Scan(&n); e != nil {
-		return e
-	}
-	if n >= maxEntitiesPerStory {
-		return ErrLimit
-	}
-	return nil
 }
 
 func validEvent(in *PlotEventInput) error {
@@ -660,6 +734,9 @@ func (s *Store) CreateEvent(ctx context.Context, storyID, lineID, uid string, in
 		return PlotEvent{}, e
 	}
 	defer tx.Rollback(ctx)
+	if e = lockOwnedStory(ctx, tx, storyID, uid); e != nil {
+		return PlotEvent{}, e
+	}
 	if e = eventChapter(ctx, tx, storyID, in.ChapterID); e != nil {
 		return PlotEvent{}, e
 	}
@@ -667,8 +744,7 @@ func (s *Store) CreateEvent(ctx context.Context, storyID, lineID, uid string, in
 	if e = tx.QueryRow(ctx, `SELECT count(*) FROM plot_events WHERE plot_line_id=$1`, lineID).Scan(&n); e != nil {
 		return PlotEvent{}, e
 	}
-	// Counted inside the transaction, like the story and chapter ceilings, so
-	// concurrent creates cannot both pass the check.
+	// Counted under the story lock, so concurrent creates cannot both pass.
 	if n >= maxEntitiesPerStory {
 		return PlotEvent{}, ErrLimit
 	}
@@ -685,6 +761,9 @@ func (s *Store) CreateEvent(ctx context.Context, storyID, lineID, uid string, in
 		return PlotEvent{}, e
 	}
 	if e = s.outbox(ctx, tx, "plot_event", id.String(), storyID, "upsert", 1); e != nil {
+		return PlotEvent{}, e
+	}
+	if e = eventBudget.within(ctx, tx, storyID); e != nil {
 		return PlotEvent{}, e
 	}
 	if e = tx.Commit(ctx); e != nil {
@@ -722,6 +801,9 @@ func (s *Store) UpdateEvent(ctx context.Context, storyID, lineID, id, uid string
 		return PlotEvent{}, e
 	}
 	defer tx.Rollback(ctx)
+	if e = lockOwnedStory(ctx, tx, storyID, uid); e != nil {
+		return PlotEvent{}, e
+	}
 	// Revision first: a stale write naming a since-deleted chapter is a
 	// conflict, not bad input.
 	var current int64
@@ -756,6 +838,9 @@ func (s *Store) UpdateEvent(ctx context.Context, storyID, lineID, id, uid string
 		return PlotEvent{}, e
 	}
 	if e = s.outbox(ctx, tx, "plot_event", id, storyID, "upsert", rev+1); e != nil {
+		return PlotEvent{}, e
+	}
+	if e = eventBudget.within(ctx, tx, storyID); e != nil {
 		return PlotEvent{}, e
 	}
 	if e = tx.Commit(ctx); e != nil {

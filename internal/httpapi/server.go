@@ -1,12 +1,16 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -94,7 +98,20 @@ func New(s *store.Store, a *auth.Verifier, origins []string, rl RateLimit) http.
 	// signal. Rate limiting then sits inside CORS, so a throttled caller still
 	// gets the headers their browser needs to read the 429, and outside
 	// everything else, so a throttled request costs no database work.
-	return x.withGzip(x.withLogging(x.withServiceScope(x.withCORS(x.withRateLimit(x.withJSON(m))))))
+	return x.withGzip(x.withLogging(x.withServiceScope(x.withCORS(x.withRateLimit(x.withJSON(withDeadline(m, requestTimeout)))))))
+}
+
+// requestTimeout is how long a request may work, waiting for a database
+// connection included. It is shorter than the server's write timeout, so a
+// request that runs out still gets its 503.
+const requestTimeout = 30 * time.Second
+
+func withDeadline(next http.Handler, d time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), d)
+		defer cancel()
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
 }
 
 func (s *Server) withCORS(next http.Handler) http.Handler {
@@ -523,6 +540,7 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) (string, bool) {
 func (s *Server) withJSON(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -565,6 +583,10 @@ func respond(w http.ResponseWriter, v any, e error) {
 		writeError(w, http.StatusTooManyRequests, e.Error())
 	case errors.Is(e, store.ErrValidation):
 		writeError(w, http.StatusUnprocessableEntity, e.Error())
+	case ranOutOfTime(e):
+		logError(w, e)
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "the service is busy; try again")
 	default:
 		if status, msg, ok := translatePgError(e); ok {
 			writeError(w, status, msg)
@@ -575,6 +597,20 @@ func respond(w http.ResponseWriter, v any, e error) {
 		logError(w, e)
 		writeError(w, http.StatusInternalServerError, "internal server error")
 	}
+}
+
+// ranOutOfTime reports a request stopped by its deadline or by one of the
+// serving pool's limits (store.ServingLimits), none of which committed.
+func ranOutOfTime(e error) bool {
+	if errors.Is(e, context.DeadlineExceeded) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(e, &pgErr) {
+		return false
+	}
+	// query_canceled, lock_not_available, idle_in_transaction_session_timeout.
+	return pgErr.Code == "57014" || pgErr.Code == "55P03" || pgErr.Code == "25P03"
 }
 
 // translatePgError turns the constraint violations that a bad request can
@@ -601,10 +637,38 @@ func translatePgError(e error) (int, string, bool) {
 	}
 	return 0, "", false
 }
+
+// write sends v as JSON. A list goes out one element at a time: the encoder
+// builds each value it is given in memory first, and a whole list of chapters
+// would double what the request already holds. HTML characters are left as they
+// are, which matters for size (a chapter is mostly markup) and is safe because
+// the response is labelled JSON and nosniff.
 func write(w http.ResponseWriter, status int, v any) {
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	list := reflect.ValueOf(v)
+	if list.Kind() != reflect.Slice || list.IsNil() || list.Type().Implements(jsonMarshaler) {
+		_ = enc.Encode(v)
+		return
+	}
+	sep := "["
+	for i := range list.Len() {
+		if _, e := io.WriteString(w, sep); e != nil {
+			return
+		}
+		if e := enc.Encode(list.Index(i).Interface()); e != nil {
+			return
+		}
+		sep = ","
+	}
+	if list.Len() == 0 {
+		_, _ = io.WriteString(w, sep)
+	}
+	_, _ = io.WriteString(w, "]\n")
 }
+
+var jsonMarshaler = reflect.TypeFor[json.Marshaler]()
 
 // required rejects a blank mandatory field. It writes the 400 itself, because
 // the callers that guard on it return immediately — an earlier version of this

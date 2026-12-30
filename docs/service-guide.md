@@ -80,10 +80,12 @@ go run ./cmd/api migrate
 ```
 
 Locally the API also migrates on startup (`MIGRATE_ON_START`, default true).
-Production sets it false: the API logs in as `story_data_api`, which cannot
-run DDL, and the deploy runs the `novelsync-story-data-migrate` job as the
-schema owner first. The API then only checks that the database has reached
-its newest migration, and refuses to start if it has not.
+In production and on Cloud Run it defaults to false and `true` is refused, and
+a Cloud Run service must set `AUTH_MODE=production` explicitly or it does not
+start. The API logs in as `story_data_api`, which cannot run DDL, and the
+deploy runs the `novelsync-story-data-migrate` job as the schema owner first.
+The API then only checks that the database has reached its newest migration,
+and refuses to start if it has not.
 
 ### Database roles
 
@@ -135,6 +137,7 @@ Migration groups correspond to product domains:
 | `000061` | Paragraph comments: anchor columns on `story_comments` |
 | `000062` | Comment tombstones (`removed_at`, `removed_by`), `stories.paragraph_comments_open`, the `comment.remove` audit action |
 | `000063` | Onboarding tour progress (`user_tours`) |
+| `000064` | The `competition.update` and `competition.host_cancel` audit actions |
 
 **Plot events and chapters.** An event's `chapterId` is a chapter of the same
 story or null (unassigned); the store checks this before writing. Deleting a
@@ -344,8 +347,31 @@ silently reverting to the default. Ballot size is capped per competition by
 `competitions.max_votes_per_user`.
 
 The **creator** may not join their own competition (`403`), and so can neither
-enter nor vote in it. They keep the host share of entry fees and get the prize
-back when nobody wins, so they must have no say in the result.
+enter nor vote in it. They take the host share of entry fees, or the prize back
+when nobody wins, so they must have no say in the result.
+
+When a competition settles with a winner, the entry fees are split between the
+host and the platform. When it settles with no votes, every held fee goes back
+to whoever paid it and the prize to the host, with no platform share, as on a
+cancellation.
+
+### Host actions on a competition
+
+Hosting is an admin power, so saving, publishing, editing, discarding and
+cancelling need a current admin claim as well as being the creator. The claim
+is checked with the same revocation check as `/v1/admin/*`.
+
+- `PATCH /v1/competitions/{id}` can move the entry and voting deadlines later,
+  never earlier, and cannot change the start date once entries are open. A date
+  in the same minute as the stored one counts as unchanged. Each edit writes a
+  `competition.update` audit row.
+- `POST /v1/competitions/{id}/cancel` is refused (`422`) from
+  `voting_deadline_at` on. It writes a `competition.host_cancel` audit row. An
+  admin who must cancel later, or someone else's competition, uses the admin
+  route, which requires a reason.
+
+Settling and advancing stay open to the creator: both only do what the clock
+already allows, and any read does the same.
 
 ### Competition voting deadline
 
@@ -356,9 +382,8 @@ voting is open:
 - `CastBallot` refuses (`422`) once `now() >= voting_deadline_at`, including a
   recast of an existing ballot.
 - `SettleCompetition` refuses (`422`) while `now() < voting_deadline_at`, for
-  the creator and admins alike. Settling early at zero ballots would return the
-  prize and the host's fee share to the creator; `CancelCompetition`, which
-  refunds every fee, is the way to end a competition early.
+  the creator and admins alike, since the ballots are not all in.
+  `CancelCompetition`, which refunds every fee, is the way to end one early.
 
 Settlement re-reads the competition under a row lock inside its transaction,
 so it is idempotent under a race as well as on retry: a settle that waited on
@@ -431,6 +456,16 @@ which lets one slow client hold a goroutine indefinitely. `serve` drains on
 before an instance goes away. Both are covered by tests in `cmd/api`, since
 `go vet` does not catch either.
 
+**Time and memory per request.** A request has 30 seconds, waiting for a
+database connection included (`requestTimeout`). The serving pool also sets
+`statement_timeout` 15s, `lock_timeout` 5s and an idle-in-transaction limit
+(`store.ServingLimits`); `migrate`, `sync-recs` and `settle-due` do not get
+them, nor does a Neon `-pooler` host, which refuses them. Running out of any
+answers a `503` with `Retry-After`, and nothing was committed. Lists are
+encoded one element at a time (`write`), and the image sets
+`GOMEMLIMIT=400MiB` for the 512 MiB instance. Cloud Run sends an instance at
+most 20 requests at once.
+
 ## Input validation
 
 `internal/store/validate.go` holds the ceilings and the URL rule; every write
@@ -447,8 +482,22 @@ database decide or storing the value.
   20 000, tags 20 per record at 100 each, JSON blobs 16 KB. Counted in
   **runes**, matching the SQL `char_length`, so a limit means the same thing in
   every script.
+- **Chapters**: 5 000 words and 100 000 characters of stored HTML each, and
+  8 000 characters for a summary.
 - **Per-story entity ceilings**: 200 characters, places, plot lines, and events
-  per plot line, alongside the existing 50 chapters and 100 stories per user.
+  per plot line, 1 000 events in all, alongside the existing 50 chapters and
+  100 stories per user.
+- **Collection sizes** (`internal/store/budget.go`). A story's characters, its
+  places and its plot lines each hold at most 4 MB of text, its plot events
+  another 4 MB, and its chapters 8 MB, since the owner's lists return them in
+  one response. Each is checked after the write, inside a transaction that
+  locked the story, so concurrent writes cannot pass together. A new
+  collection that a list returns whole needs an entry there.
+- **Assistant conversations**: 100 threads per story; 2 000 messages and 20 MB
+  as stored per thread; 200 checkpoints and 4 MB of them per thread. A member
+  can write 256 MB of conversation a day, edits included (`429` past that). A
+  page of messages also ends at 4 MB, so it may hold fewer than `limit`;
+  follow `nextCursor` rather than counting.
 - These are the outer wall, deliberately looser than the editor and the MCP
   write tools (`taleTribe-agents/mcp_server/writes.py`), which carry the
   product contract. Nothing a client legitimately produced is rejected.

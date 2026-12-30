@@ -23,8 +23,9 @@ type Config struct {
 	ServiceAccounts  []string
 	ServiceAudiences []string
 	CORSOrigins      []string
-	// MigrateOnStart runs migrations before serving. Production sets it false:
-	// the API's role cannot run DDL, so a migrate job runs them first.
+	// MigrateOnStart runs migrations before serving. It defaults to true
+	// locally and is refused in production, where the API's role cannot run DDL
+	// and a migrate job runs them first.
 	MigrateOnStart bool
 	// VoterMinProfileAge is how long a public profile must exist before its
 	// owner may cast a competition ballot. nil means the variable was unset
@@ -53,7 +54,14 @@ func Load() (Config, error) {
 		return Config{}, e
 	}
 	c.VoterMinProfileAge = age
-	switch strings.ToLower(value("MIGRATE_ON_START", "true")) {
+	// Production serves as a role that cannot run DDL, and main checks that role
+	// only when it does not migrate, so migrating is a local-only default.
+	onCloudRun := OnCloudRun()
+	migrateDefault := "true"
+	if onCloudRun || c.AuthMode == "production" {
+		migrateDefault = "false"
+	}
+	switch strings.ToLower(value("MIGRATE_ON_START", migrateDefault)) {
 	case "true":
 		c.MigrateOnStart = true
 	case "false":
@@ -69,6 +77,14 @@ func Load() (Config, error) {
 	if c.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")
 	}
+	// The dev default trusts X-User-ID and X-Admin, so a deployed service has to
+	// name its mode. Jobs serve no requests and need not.
+	if set(os.Getenv("K_SERVICE")) && strings.TrimSpace(os.Getenv("AUTH_MODE")) != "production" {
+		return Config{}, fmt.Errorf("AUTH_MODE=production is required on Cloud Run")
+	}
+	if c.MigrateOnStart && (onCloudRun || c.AuthMode == "production") {
+		return Config{}, fmt.Errorf("MIGRATE_ON_START=true is for local use; run the migrate command as the schema owner instead")
+	}
 	if c.AuthMode != "dev" && c.AuthMode != "production" {
 		return Config{}, fmt.Errorf("AUTH_MODE must be dev or production")
 	}
@@ -83,6 +99,11 @@ func Load() (Config, error) {
 	}
 	return c, nil
 }
+
+// OnCloudRun reports whether this is a Cloud Run service revision or job.
+func OnCloudRun() bool { return set(os.Getenv("K_SERVICE")) || set(os.Getenv("CLOUD_RUN_JOB")) }
+
+func set(v string) bool { return strings.TrimSpace(v) != "" }
 
 // optionalDuration parses a Go duration such as "24h" or "0", returning nil
 // when the variable is unset. A malformed value is an error rather than a

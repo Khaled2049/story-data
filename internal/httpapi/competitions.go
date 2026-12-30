@@ -121,7 +121,7 @@ func (s *Server) competition(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.Method == http.MethodDelete {
-			respond(w, nil, s.store.DiscardCompetitionDraft(r.Context(), id, uid))
+			respond(w, nil, s.store.DiscardCompetitionDraft(r.Context(), id, uid, s.isHostAdmin(r)))
 			return
 		}
 		if r.Method == http.MethodPatch {
@@ -129,7 +129,7 @@ func (s *Server) competition(w http.ResponseWriter, r *http.Request) {
 			if !decode(w, r, &in) {
 				return
 			}
-			x, e := s.store.UpdateCompetition(r.Context(), id, uid, in)
+			x, e := s.store.UpdateCompetition(r.Context(), id, uid, s.isHostAdmin(r), in)
 			respond(w, x, e)
 			return
 		}
@@ -186,7 +186,7 @@ func (s *Server) competition(w http.ResponseWriter, r *http.Request) {
 		if !decode(w, r, &in) {
 			return
 		}
-		x, e := s.store.CancelCompetition(r.Context(), id, uid, s.isAdmin(r), in.Reason)
+		x, e := s.store.CancelCompetition(r.Context(), id, uid, s.isHostAdmin(r), in.Reason)
 		respond(w, x, e)
 	case len(p) == 2 && p[1] == "advance" && r.Method == http.MethodPost:
 		var in struct {
@@ -256,7 +256,7 @@ func (s *Server) competitionDrafts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.URL.Query().Get("competitionId")
-	x, e := s.store.SaveDraft(r.Context(), uid, s.isAdmin(r), id, in)
+	x, e := s.store.SaveDraft(r.Context(), uid, s.isHostAdmin(r), id, in)
 	if e == nil {
 		write(w, http.StatusCreated, x)
 	} else {
@@ -274,10 +274,18 @@ func (s *Server) competitionPublish(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || !decode(w, r, &in) {
 		return
 	}
-	x, e := s.store.PublishCompetition(r.Context(), in.CompetitionID, uid, s.isAdmin(r))
+	x, e := s.store.PublishCompetition(r.Context(), in.CompetitionID, uid, s.isHostAdmin(r))
 	respond(w, x, e)
 }
 func (s *Server) isAdmin(r *http.Request) bool {
 	ok, e := s.auth.IsAdmin(r.Context(), r)
+	return e == nil && ok
+}
+
+// isHostAdmin is isAdmin with the revocation check the /v1/admin routes use,
+// for the host actions that set terms or move the prize: taking the claim away
+// and revoking the session ends them at once, not when the token expires.
+func (s *Server) isHostAdmin(r *http.Request) bool {
+	_, ok, e := s.auth.Admin(r.Context(), r)
 	return e == nil && ok
 }
