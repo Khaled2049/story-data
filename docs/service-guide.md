@@ -349,6 +349,24 @@ The **creator** may not join their own competition (`403`), and so can neither
 enter nor vote in it. They keep the host share of entry fees and get the prize
 back when nobody wins, so they must have no say in the result.
 
+### Host actions on a competition
+
+Hosting is an admin power, so saving, publishing, editing, discarding and
+cancelling need a current admin claim as well as being the creator. The claim
+is checked with the same revocation check as `/v1/admin/*`.
+
+- `PATCH /v1/competitions/{id}` can move the entry and voting deadlines later,
+  never earlier, and cannot change the start date once entries are open. A date
+  in the same minute as the stored one counts as unchanged. Each edit writes a
+  `competition.update` audit row.
+- `POST /v1/competitions/{id}/cancel` is refused (`422`) from
+  `voting_deadline_at` on. It writes a `competition.host_cancel` audit row. An
+  admin who must cancel later, or someone else's competition, uses the admin
+  route, which requires a reason.
+
+Settling and advancing stay open to the creator: both only do what the clock
+already allows, and any read does the same.
+
 ### Competition voting deadline
 
 `voting_deadline_at` is enforced, judged on the database clock. A competition

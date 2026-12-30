@@ -133,9 +133,8 @@ func agedProfile(t *testing.T, uid string) {
 func advance(t *testing.T, uid, competitionID, phase string) {
 	t.Helper()
 	if phase == "voting" {
-		call(t, "PATCH", "/v1/competitions/"+competitionID, uid, map[string]any{
-			"deadline": time.Now().UTC().Add(-time.Minute).Format(time.RFC3339),
-		}).expect(http.StatusOK)
+		// A host can only extend a deadline, so the clock is moved directly.
+		passTime(t, competitionID, "deadline_at")
 	}
 	got := call(t, "POST", "/v1/competitions/"+competitionID+"/advance", uid,
 		map[string]any{"targetPhase": phase}).expect(http.StatusOK).json()
@@ -1267,7 +1266,7 @@ func TestCompetitionCancelRefundsPrizeAndEveryEntryFee(t *testing.T) {
 	enter(t, carol, id)
 
 	cancelled := call(t, "POST", "/v1/competitions/"+id+"/cancel", alice,
-		map[string]any{"reason": "not enough entries"}).expect(http.StatusOK).json()
+		map[string]any{"reason": "not enough entries"}, asAdmin).expect(http.StatusOK).json()
 	if cancelled["phase"] != "cancelled" {
 		t.Fatalf("phase = %v, want cancelled", cancelled["phase"])
 	}
@@ -1287,10 +1286,10 @@ func TestCompetitionCancelIsIdempotentAndBlockedAfterSettlement(t *testing.T) {
 	enter(t, bob, id)
 
 	call(t, "POST", "/v1/competitions/"+id+"/cancel", alice,
-		map[string]any{"reason": "first"}).expect(http.StatusOK)
+		map[string]any{"reason": "first"}, asAdmin).expect(http.StatusOK)
 	before := dbBalance(t, userAccount(bob))
 	call(t, "POST", "/v1/competitions/"+id+"/cancel", alice,
-		map[string]any{"reason": "second"}).expect(http.StatusOK)
+		map[string]any{"reason": "second"}, asAdmin).expect(http.StatusOK)
 	if now := dbBalance(t, userAccount(bob)); now != before {
 		t.Errorf("second cancel refunded again: %s then %s", before, now)
 	}
@@ -1307,7 +1306,7 @@ func TestCompetitionCancelIsIdempotentAndBlockedAfterSettlement(t *testing.T) {
 	passTime(t, other, "voting_deadline_at")
 	call(t, "POST", "/v1/competitions/"+other+"/settle", alice, nil).expect(http.StatusOK)
 	call(t, "POST", "/v1/competitions/"+other+"/cancel", alice,
-		map[string]any{"reason": "too late"}).expect(http.StatusUnprocessableEntity)
+		map[string]any{"reason": "too late"}, asAdmin).expect(http.StatusUnprocessableEntity)
 	assertLedgerIntact(t)
 }
 
@@ -1317,7 +1316,93 @@ func TestCompetitionCancelIsCreatorOrAdminOnly(t *testing.T) {
 
 	call(t, "POST", "/v1/competitions/"+id+"/cancel", bob,
 		map[string]any{"reason": "mine now"}).expect(http.StatusForbidden)
+	// Another admin cancels from the admin page, with a reason on record.
+	call(t, "POST", "/v1/competitions/"+id+"/cancel", bob,
+		map[string]any{"reason": "mine now"}, asAdmin).expect(http.StatusForbidden)
 	assertBalance(t, escrowAccount(id), tale(100))
+}
+
+// Hosting is admin-only, so a host who has lost the claim loses the powers
+// that move money or dates on the competitions they already host.
+func TestDemotedHostCannotEditOrCancel(t *testing.T) {
+	reset(t)
+	id := openCompetition(t, alice, "Demoted", tale(100), tale(10))
+	later := time.Now().UTC().Add(48 * time.Hour).Format(time.RFC3339)
+
+	call(t, "PATCH", "/v1/competitions/"+id, alice,
+		map[string]any{"votingDeadline": later}).expect(http.StatusForbidden)
+	call(t, "POST", "/v1/competitions/"+id+"/cancel", alice,
+		map[string]any{"reason": "keep the prize"}).expect(http.StatusForbidden)
+	assertBalance(t, escrowAccount(id), tale(100))
+
+	draft := newDraft(t, alice, "Draft", tale(10), "0")["id"].(string)
+	call(t, "DELETE", "/v1/competitions/"+draft, alice, nil).expect(http.StatusForbidden)
+	call(t, "POST", "/v1/competition-publish", alice,
+		map[string]any{"competitionId": draft}).expect(http.StatusForbidden)
+}
+
+// Entrants join against the advertised dates.
+func TestHostCanOnlyExtendDeadlines(t *testing.T) {
+	reset(t)
+	id := openCompetition(t, alice, "Fixed dates", tale(100), tale(10))
+	grantInitial(t, bob)
+	enter(t, bob, id)
+	c := get(t, "/v1/competitions/"+id, alice).expect(http.StatusOK).json()
+	deadline, _ := time.Parse(time.RFC3339, c["deadline"].(string))
+	voting, _ := time.Parse(time.RFC3339, c["votingDeadline"].(string))
+	past := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
+
+	call(t, "PATCH", "/v1/competitions/"+id, alice,
+		map[string]any{"deadline": past}, asAdmin).expect(http.StatusUnprocessableEntity)
+	call(t, "PATCH", "/v1/competitions/"+id, alice,
+		map[string]any{"votingDeadline": voting.Add(-2 * time.Minute).Format(time.RFC3339)}, asAdmin).
+		expect(http.StatusUnprocessableEntity)
+	call(t, "PATCH", "/v1/competitions/"+id, alice,
+		map[string]any{"startDate": past}, asAdmin).expect(http.StatusUnprocessableEntity)
+
+	// The editor sends every date on every save, cut to the minute.
+	start, _ := time.Parse(time.RFC3339, c["startDate"].(string))
+	kept := call(t, "PATCH", "/v1/competitions/"+id, alice, map[string]any{
+		"description":    "a typo fixed",
+		"startDate":      start.Truncate(time.Minute).Format(time.RFC3339),
+		"deadline":       deadline.Truncate(time.Minute).Format(time.RFC3339),
+		"votingDeadline": voting.Truncate(time.Minute).Format(time.RFC3339),
+	}, asAdmin).expect(http.StatusOK).json()
+	if kept["deadline"] != c["deadline"] || kept["votingDeadline"] != c["votingDeadline"] || kept["description"] != "a typo fixed" {
+		t.Fatalf("an edit that left the dates alone gave %v", kept)
+	}
+
+	got := call(t, "PATCH", "/v1/competitions/"+id, alice, map[string]any{
+		"deadline":       deadline.Add(time.Hour).Format(time.RFC3339),
+		"votingDeadline": voting.Add(time.Hour).Format(time.RFC3339),
+	}, asAdmin).expect(http.StatusOK).json()
+	if got["phase"] != "open" {
+		t.Fatalf("phase after extension = %v, want open", got["phase"])
+	}
+	var n int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM admin_audit WHERE target_id=$1::uuid AND action='competition.update' AND actor_id=$2`,
+		id, alice).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("competition.update audit rows = %d, %v; want one per saved edit", n, err)
+	}
+}
+
+// After voting closes the result is decided.
+func TestHostCannotCancelAfterVotingCloses(t *testing.T) {
+	reset(t)
+	id := openCompetition(t, alice, "Decided", tale(100), "0")
+	grantInitial(t, bob, dave)
+	enter(t, bob, id)
+	registerVoter(t, dave, id)
+	advance(t, alice, id, "voting")
+	call(t, "PUT", "/v1/competitions/"+id+"/ballots/me", dave,
+		map[string]any{"submissionIds": []string{bob}}).expect(http.StatusNoContent)
+	passTime(t, id, "voting_deadline_at")
+
+	call(t, "POST", "/v1/competitions/"+id+"/cancel", alice,
+		map[string]any{"reason": "no"}, asAdmin).expect(http.StatusUnprocessableEntity)
+	assertBalance(t, escrowAccount(id), tale(100))
+	assertLedgerIntact(t)
 }
 
 // ── listing ─────────────────────────────────────────────────────────────────
@@ -1516,7 +1601,7 @@ func TestAdvanceCannotCancel(t *testing.T) {
 	// The real cancel endpoint refunds, which is the whole reason /advance
 	// must not be able to reach the phase.
 	call(t, "POST", "/v1/competitions/"+id+"/cancel", alice,
-		map[string]any{"reason": "changed my mind"}).expect(http.StatusOK)
+		map[string]any{"reason": "changed my mind"}, asAdmin).expect(http.StatusOK)
 	assertBalance(t, userAccount(bob), tale(initialGrantTale))
 	assertBalance(t, userAccount(alice), tale(initialGrantTale))
 	assertBalance(t, escrowAccount(id), "0")
@@ -1557,7 +1642,7 @@ func TestAdvanceOnlyFollowsTheClock(t *testing.T) {
 	// it is in the past the same advance call performs the transition.
 	call(t, "PATCH", "/v1/competitions/"+id, alice, map[string]any{
 		"startDate": now.Add(-time.Minute).Format(time.RFC3339),
-	}).expect(http.StatusOK)
+	}, asAdmin).expect(http.StatusOK)
 	opened := call(t, "POST", "/v1/competitions/"+id+"/advance", alice,
 		map[string]any{"targetPhase": "open"}).expect(http.StatusOK).json()
 	if opened["phase"] != "open" {
@@ -1686,9 +1771,9 @@ func TestCompetitionDiscardDraft(t *testing.T) {
 	id := draft["id"].(string)
 
 	// Someone else cannot discard it.
-	call(t, "DELETE", "/v1/competitions/"+id, bob, nil).expect(http.StatusForbidden)
+	call(t, "DELETE", "/v1/competitions/"+id, bob, nil, asAdmin).expect(http.StatusForbidden)
 
-	call(t, "DELETE", "/v1/competitions/"+id, alice, nil).expect(http.StatusNoContent)
+	call(t, "DELETE", "/v1/competitions/"+id, alice, nil, asAdmin).expect(http.StatusNoContent)
 	get(t, "/v1/competitions/"+id, alice).expect(http.StatusNotFound)
 
 	// A published competition is not a draft and cannot be discarded.
@@ -1832,7 +1917,7 @@ func TestCompetitionFullLifecycle(t *testing.T) {
 	again := call(t, "POST", path+"/settle", alice, nil).expect(http.StatusOK).json()
 	expectPhase("second settle", again, "settled")
 	call(t, "POST", path+"/cancel", alice,
-		map[string]any{"reason": "too late"}).expect(http.StatusUnprocessableEntity)
+		map[string]any{"reason": "too late"}, asAdmin).expect(http.StatusUnprocessableEntity)
 	call(t, "PUT", ballot, dave, map[string]any{"submissionIds": []string{bob}}).
 		expect(http.StatusUnprocessableEntity)
 	assertBalance(t, userAccount(carol), tale(initialGrantTale-10+100))

@@ -588,7 +588,10 @@ func (s *Store) PublishCompetition(ctx context.Context, id, user string, admin b
 	}
 	return s.competition(ctx, id, user)
 }
-func (s *Store) DiscardCompetitionDraft(ctx context.Context, id, user string) error {
+func (s *Store) DiscardCompetitionDraft(ctx context.Context, id, user string, admin bool) error {
+	if !admin {
+		return ErrForbidden
+	}
 	return s.discardCompetitionDraft(ctx, s.db, id, user)
 }
 func (s *Store) discardCompetitionDraft(ctx context.Context, q execer, id, user string) error {
@@ -601,7 +604,15 @@ func (s *Store) discardCompetitionDraft(ctx context.Context, q execer, id, user 
 	}
 	return nil
 }
-func (s *Store) UpdateCompetition(ctx context.Context, id, user string, in CompetitionInput) (Competition, error) {
+
+// UpdateCompetition is the host's edit of a published competition. Hosting
+// is admin-only, so a host who has lost the admin claim loses this too.
+// Entrants join against the advertised dates, so the deadlines can only move
+// later.
+func (s *Store) UpdateCompetition(ctx context.Context, id, user string, admin bool, in CompetitionInput) (Competition, error) {
+	if !admin {
+		return Competition{}, ErrForbidden
+	}
 	c, e := s.competition(ctx, id, user)
 	if e != nil {
 		return c, e
@@ -650,14 +661,58 @@ func (s *Store) UpdateCompetition(ctx context.Context, id, user string, in Compe
 	if in.VotingDeadline != nil {
 		voting = in.VotingDeadline
 	}
+	// The editor's date fields hold whole minutes and it always sends all
+	// three, so a date in the stored one's minute is an unchanged date.
+	start = keepSameMinute(start, c.StartDate)
+	deadline = keepSameMinute(deadline, c.Deadline)
+	voting = keepSameMinute(voting, c.VotingDeadline)
 	if start == nil || deadline == nil || voting == nil || !start.Before(*deadline) || !deadline.Before(*voting) {
 		return c, ErrValidation
 	}
-	_, e = s.db.Exec(ctx, `UPDATE competitions SET title=$1,description=$2,category=$3,tags=$4,max_participants=$5,start_at=$6,deadline_at=$7,voting_deadline_at=$8,updated_at=now() WHERE id=$9`, title, desc, category, tags, max, start, deadline, voting, id)
+	if c.Phase == "open" && start != c.StartDate {
+		return c, sentinelErrf(ErrValidation, "the start date cannot change once a competition is open")
+	}
+	if earlier(deadline, c.Deadline) || earlier(voting, c.VotingDeadline) {
+		return c, sentinelErrf(ErrValidation, "a published competition's deadlines can only move later")
+	}
+	tx, e := s.db.Begin(ctx)
 	if e != nil {
 		return c, e
 	}
+	defer tx.Rollback(ctx)
+	// Guarded on the phase and dates it was read at, so a concurrent sweep or
+	// edit cannot slip a change past the checks above.
+	cmd, e := tx.Exec(ctx, `UPDATE competitions SET title=$1,description=$2,category=$3,tags=$4,max_participants=$5,start_at=$6,deadline_at=$7,voting_deadline_at=$8,updated_at=now()
+		WHERE id=$9 AND phase=$10 AND deadline_at IS NOT DISTINCT FROM $11 AND voting_deadline_at IS NOT DISTINCT FROM $12`,
+		title, desc, category, tags, max, start, deadline, voting, id, c.Phase, c.Deadline, c.VotingDeadline)
+	if e != nil {
+		return c, e
+	}
+	if cmd.RowsAffected() == 0 {
+		return c, ErrConflict
+	}
+	if e = writeAdminAudit(ctx, tx, user, "competition.update", id, map[string]any{
+		"phase": c.Phase, "startDate": start, "deadline": deadline, "votingDeadline": voting,
+	}); e != nil {
+		return c, e
+	}
+	if e = tx.Commit(ctx); e != nil {
+		return c, e
+	}
 	return s.competition(ctx, id, user)
+}
+
+// keepSameMinute returns cur itself when next falls in the same minute.
+func keepSameMinute(next, cur *time.Time) *time.Time {
+	if next != nil && cur != nil && next.Truncate(time.Minute).Equal(cur.Truncate(time.Minute)) {
+		return cur
+	}
+	return next
+}
+
+// earlier reports whether next moves an existing time earlier.
+func earlier(next, cur *time.Time) bool {
+	return cur != nil && next != nil && next.Before(*cur)
 }
 func (s *Store) JoinCompetition(ctx context.Context, id, user string) error {
 	tx, e := s.db.Begin(ctx)
@@ -846,8 +901,27 @@ func (s *Store) WithdrawCompetitionSubmission(ctx context.Context, id, user stri
 	}
 	return tx.Commit(ctx)
 }
+
+// CancelCompetition is the host's own cancel. Hosting is admin-only, so it
+// needs a current admin claim as well as being the creator; another admin
+// cancels from the admin page, which requires a reason. Once voting has
+// closed the result is decided, so a host cancel is refused.
 func (s *Store) CancelCompetition(ctx context.Context, id, user string, admin bool, reason string) (Competition, error) {
-	return s.cancelCompetition(ctx, id, user, admin, reason, nil)
+	if !admin {
+		return Competition{}, ErrForbidden
+	}
+	reason = strings.TrimSpace(reason)
+	if len(reason) > 500 {
+		return Competition{}, ErrValidation
+	}
+	return s.cancelCompetition(ctx, id, user, false, reason, func(ctx context.Context, tx pgx.Tx, c Competition) error {
+		if c.VotingDeadline != nil && !time.Now().Before(*c.VotingDeadline) {
+			return sentinelErrf(ErrValidation, "voting has closed, so this competition can no longer be cancelled")
+		}
+		return writeAdminAudit(ctx, tx, user, "competition.host_cancel", c.ID, map[string]any{
+			"phase": c.Phase, "reason": reason,
+		})
+	})
 }
 
 // CancelAdminCompetition is CancelCompetition from the admin page. A reason is
