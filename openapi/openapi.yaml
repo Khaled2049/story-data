@@ -558,7 +558,7 @@ paths:
       summary: Create an assistant thread
       security: [{ firebaseBearer: [] }]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/AssistantThreadInput' } } } }
-      responses: { '201': { description: Thread created }, '404': { description: Story unavailable } }
+      responses: { '201': { description: Thread created }, '404': { description: Story unavailable }, '422': { description: Story already has the most threads allowed } }
   /v1/stories/{storyId}/assistant-threads/{threadId}:
     parameters:
       - { name: storyId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -585,7 +585,7 @@ paths:
       parameters:
         - { name: cursor, in: query, schema: { type: string } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
-      responses: { '200': { description: Cursor-paginated messages }, '404': { description: Thread unavailable } }
+      responses: { '200': { description: 'Cursor-paginated messages. A page of very large messages can end before limit, so follow nextCursor.' }, '404': { description: Thread unavailable } }
     post:
       summary: Append a message idempotently
       security: [{ firebaseBearer: [] }]

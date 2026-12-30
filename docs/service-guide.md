@@ -137,6 +137,7 @@ Migration groups correspond to product domains:
 | `000061` | Paragraph comments: anchor columns on `story_comments` |
 | `000062` | Comment tombstones (`removed_at`, `removed_by`), `stories.paragraph_comments_open`, the `comment.remove` audit action |
 | `000063` | Onboarding tour progress (`user_tours`) |
+| `000064` | The `competition.update` and `competition.host_cancel` audit actions |
 
 **Plot events and chapters.** An event's `chapterId` is a chapter of the same
 story or null (unassigned); the store checks this before writing. Deleting a
