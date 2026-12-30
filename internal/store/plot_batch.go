@@ -22,6 +22,9 @@ func (s *Store) CreateEvents(ctx context.Context, storyID, lineID, uid string, i
 		return nil, e
 	}
 	defer tx.Rollback(ctx)
+	if e = lockOwnedStory(ctx, tx, storyID, uid); e != nil {
+		return nil, e
+	}
 	if _, e = tx.Exec(ctx, `SELECT id FROM plot_lines WHERE id=$1 AND story_id=$2 FOR UPDATE`, lineID, storyID); e != nil {
 		return nil, e
 	}
@@ -60,20 +63,15 @@ func (s *Store) CreatePlotWithEvents(ctx context.Context, storyID, uid string, l
 		return PlotLine{}, e
 	}
 	defer tx.Rollback(ctx)
-	// Serialize new-line capacity checks for calls through this endpoint.
-	if _, e = tx.Exec(ctx, `SELECT id FROM stories WHERE id=$1 FOR UPDATE`, storyID); e != nil {
+	if e = lockOwnedStory(ctx, tx, storyID, uid); e != nil {
 		return PlotLine{}, e
-	}
-	var count int
-	if e = tx.QueryRow(ctx, `SELECT count(*) FROM plot_lines WHERE story_id=$1`, storyID).Scan(&count); e != nil {
-		return PlotLine{}, e
-	}
-	if count >= maxEntitiesPerStory {
-		return PlotLine{}, ErrLimit
 	}
 	id := uuid.New().String()
 	var out PlotLine
 	if e = tx.QueryRow(ctx, `INSERT INTO plot_lines(id,story_id,name,description) VALUES($1,$2,$3,$4) RETURNING id,name,description,revision`, id, storyID, line.Name, line.Description).Scan(&out.ID, &out.Name, &out.Description, &out.Revision); e != nil {
+		return PlotLine{}, e
+	}
+	if e = plotBudget.within(ctx, tx, storyID); e != nil {
 		return PlotLine{}, e
 	}
 	if _, e = s.insertEventBatch(ctx, tx, storyID, id, inputs); e != nil {
@@ -86,6 +84,7 @@ func (s *Store) CreatePlotWithEvents(ctx context.Context, storyID, uid string, l
 	return out, e
 }
 
+// insertEventBatch needs the caller to hold the story lock.
 func (s *Store) insertEventBatch(ctx context.Context, tx pgx.Tx, storyID, lineID string, inputs []PlotEventInput) ([]string, error) {
 	var count int
 	if e := tx.QueryRow(ctx, `SELECT count(*) FROM plot_events WHERE plot_line_id=$1`, lineID).Scan(&count); e != nil {
@@ -120,5 +119,5 @@ func (s *Store) insertEventBatch(ctx context.Context, tx pgx.Tx, storyID, lineID
 			return nil, e
 		}
 	}
-	return ids, nil
+	return ids, eventBudget.within(ctx, tx, storyID)
 }

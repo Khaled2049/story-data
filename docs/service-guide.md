@@ -467,8 +467,22 @@ database decide or storing the value.
   20 000, tags 20 per record at 100 each, JSON blobs 16 KB. Counted in
   **runes**, matching the SQL `char_length`, so a limit means the same thing in
   every script.
+- **Chapters**: 5 000 words and 100 000 characters of stored HTML each, and
+  8 000 characters for a summary.
 - **Per-story entity ceilings**: 200 characters, places, plot lines, and events
-  per plot line, alongside the existing 50 chapters and 100 stories per user.
+  per plot line, 1 000 events in all, alongside the existing 50 chapters and
+  100 stories per user.
+- **Collection sizes** (`internal/store/budget.go`). A story's characters, its
+  places and its plot lines each hold at most 4 MB of text, its plot events
+  another 4 MB, and its chapters 8 MB, since the owner's lists return them in
+  one response. Each is checked after the write, inside a transaction that
+  locked the story, so concurrent writes cannot pass together. A new
+  collection that a list returns whole needs an entry there.
+- **Assistant conversations**: 100 threads per story; 2 000 messages and 20 MB
+  as stored per thread; 200 checkpoints and 4 MB of them per thread. A member
+  can write 256 MB of conversation a day, edits included (`429` past that). A
+  page of messages also ends at 4 MB, so it may hold fewer than `limit`;
+  follow `nextCursor` rather than counting.
 - These are the outer wall, deliberately looser than the editor and the MCP
   write tools (`taleTribe-agents/mcp_server/writes.py`), which carry the
   product contract. Nothing a client legitimately produced is rejected.

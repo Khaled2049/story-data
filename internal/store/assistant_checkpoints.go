@@ -132,7 +132,7 @@ func scanAssistantCheckpoint(row pgx.Row) (AssistantCheckpoint, error) {
 }
 
 // CreateAssistantCheckpoint is idempotent per approval: a retried record
-// returns the first one instead of storing the turn twice. It shares the
+// returns the first one instead of storing the turn twice. It takes the
 // thread lock truncation takes, and the message must still exist, so a
 // checkpoint can neither be deleted by a truncate it raced nor outlive one
 // that already removed its message.
@@ -148,7 +148,7 @@ func (s *Store) CreateAssistantCheckpoint(ctx context.Context, storyID, threadID
 	defer tx.Rollback(ctx)
 	var locked uuid.UUID
 	err = tx.QueryRow(ctx, `SELECT t.id FROM assistant_threads t JOIN stories s ON s.id=t.story_id
-  WHERE t.id=$1 AND t.story_id=$2 AND s.owner_id=$3 FOR SHARE OF t`, threadID, storyID, owner).Scan(&locked)
+  WHERE t.id=$1 AND t.story_id=$2 AND s.owner_id=$3 FOR UPDATE OF t`, threadID, storyID, owner).Scan(&locked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AssistantCheckpoint{}, false, ErrNotFound
 	}
@@ -173,7 +173,16 @@ func (s *Store) CreateAssistantCheckpoint(ctx context.Context, storyID, threadID
 	if err != nil {
 		return AssistantCheckpoint{}, false, err
 	}
-	return x, tag.RowsAffected() == 1, tx.Commit(ctx)
+	created := tag.RowsAffected() == 1
+	if created {
+		if err := s.consumeAssistantBytes(ctx, tx, owner, len(items)); err != nil {
+			return AssistantCheckpoint{}, false, err
+		}
+		if err := checkpointBudget.within(ctx, tx, threadID); err != nil {
+			return AssistantCheckpoint{}, false, err
+		}
+	}
+	return x, created, tx.Commit(ctx)
 }
 
 func (s *Store) ListAssistantCheckpoints(ctx context.Context, storyID, threadID, owner string) ([]AssistantCheckpoint, error) {

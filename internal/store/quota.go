@@ -15,6 +15,9 @@ const (
 	MaxRatingsPerDay           = 50
 	MaxCompetitionDraftsPerDay = 10
 	MaxBookClubsPerDay         = 5
+	// Conversation text a member may write, edits included. A long day of
+	// drafting with the assistant is a few tens of megabytes.
+	MaxAssistantKilobytesPerDay = 256 << 10
 )
 
 // execer is the write surface shared by *pgxpool.Pool and pgx.Tx, so a quota
@@ -33,10 +36,22 @@ type execer interface {
 // spending budget for a write that then rolls back would let a user burn their
 // own quota on nothing, and worse, would let a failed write escape the count.
 func (s *Store) consumeDailyQuota(ctx context.Context, q execer, user, action string, maximum int) error {
+	return s.consumeDailyUnits(ctx, q, user, action, 1, maximum)
+}
+
+// consumeAssistantBytes meters stored conversation text, rounded up to whole
+// kilobytes.
+func (s *Store) consumeAssistantBytes(ctx context.Context, q execer, user string, bytes int) error {
+	return s.consumeDailyUnits(ctx, q, user, "assistant-kilobytes", bytes>>10+1, MaxAssistantKilobytesPerDay)
+}
+
+// consumeDailyUnits is consumeDailyQuota for work that costs more than one
+// unit. One call must cost less than the whole budget.
+func (s *Store) consumeDailyUnits(ctx context.Context, q execer, user, action string, units, maximum int) error {
 	cmd, e := q.Exec(ctx, `INSERT INTO user_daily_usage(user_id,action,day,count)
-VALUES($1,$2,current_date,1)
-ON CONFLICT(user_id,action,day) DO UPDATE SET count=user_daily_usage.count+1
-WHERE user_daily_usage.count < $3`, user, action, maximum)
+VALUES($1,$2,current_date,$4::int)
+ON CONFLICT(user_id,action,day) DO UPDATE SET count=user_daily_usage.count+$4::int
+WHERE user_daily_usage.count+$4::int <= $3`, user, action, maximum, units)
 	if e != nil {
 		return e
 	}

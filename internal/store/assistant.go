@@ -246,14 +246,29 @@ func (s *Store) CreateAssistantThread(ctx context.Context, storyID, owner string
 	if !assistantEditModes[in.EditMode] {
 		return AssistantThread{}, ErrValidation
 	}
-	row := s.db.QueryRow(ctx, `INSERT INTO assistant_threads (id,story_id,title,model,plan_mode,edit_mode)
-  SELECT $1,s.id,$2,$5,$6,$7 FROM stories s WHERE s.id=$3 AND s.owner_id=$4
-  RETURNING id,story_id,title,revision,archived_at,model,plan_mode,edit_mode,summary,summary_through,history_generation,0,created_at,updated_at`, id, title, storyID, owner, in.Model, in.PlanMode, in.EditMode)
-	x, err := scanAssistantThread(row)
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return AssistantThread{}, err
+	}
+	defer tx.Rollback(ctx)
+	var locked uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT id FROM stories WHERE id=$1 AND owner_id=$2 FOR UPDATE`, storyID, owner).Scan(&locked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AssistantThread{}, ErrNotFound
 	}
-	return x, err
+	if err != nil {
+		return AssistantThread{}, err
+	}
+	x, err := scanAssistantThread(tx.QueryRow(ctx, `INSERT INTO assistant_threads (id,story_id,title,model,plan_mode,edit_mode)
+  VALUES ($1,$3,$2,$4,$5,$6)
+  RETURNING id,story_id,title,revision,archived_at,model,plan_mode,edit_mode,summary,summary_through,history_generation,0,created_at,updated_at`, id, title, storyID, in.Model, in.PlanMode, in.EditMode))
+	if err != nil {
+		return AssistantThread{}, err
+	}
+	if err := threadBudget.within(ctx, tx, storyID); err != nil {
+		return AssistantThread{}, err
+	}
+	return x, tx.Commit(ctx)
 }
 
 func (s *Store) ListAssistantThreads(ctx context.Context, storyID, owner, cursor string, limit int) (AssistantThreadPage, error) {
@@ -411,6 +426,9 @@ func (s *Store) CreateAssistantMessage(ctx context.Context, storyID, threadID, o
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return AssistantMessage{}, err
 	}
+	if err := s.consumeAssistantBytes(ctx, tx, owner, len(in.Parts)+len(in.Metadata)); err != nil {
+		return AssistantMessage{}, err
+	}
 	var sequence int64
 	if err := tx.QueryRow(ctx, `UPDATE assistant_threads SET next_message_sequence=next_message_sequence+1,updated_at=now()
   WHERE id=$1 RETURNING next_message_sequence-1`, threadID).Scan(&sequence); err != nil {
@@ -423,6 +441,9 @@ func (s *Store) CreateAssistantMessage(ctx context.Context, storyID, threadID, o
 	  RETURNING id,thread_id,sequence,role,parts,status,metadata,idempotency_key,idempotency_fingerprint,COALESCE(run_id,''),revision,created_at,updated_at`,
 		id, threadID, sequence, in.Role, in.Parts, in.Status, in.Metadata, in.IdempotencyKey, fingerprint, in.RunID))
 	if err != nil {
+		return AssistantMessage{}, err
+	}
+	if err := messageBudget.within(ctx, tx, threadID); err != nil {
 		return AssistantMessage{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -448,14 +469,23 @@ func (s *Store) ListAssistantMessages(ctx context.Context, storyID, threadID, ow
 		return AssistantMessagePage{}, err
 	}
 	defer rows.Close()
+	// A page ends at limit messages or maxListBytes, whichever comes first, and
+	// holds at least one. The cursor continues from the last one included.
 	items := []AssistantMessage{}
+	more, size := false, 0
 	for rows.Next() {
 		x, err := scanAssistantMessage(rows)
 		if err != nil {
 			return AssistantMessagePage{}, err
 		}
+		size += len(x.Parts) + len(x.Metadata)
+		if len(items) == limit || (len(items) > 0 && size > maxListBytes) {
+			more = true
+			break
+		}
 		items = append(items, x)
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		return AssistantMessagePage{}, err
 	}
@@ -465,9 +495,8 @@ func (s *Store) ListAssistantMessages(ctx context.Context, storyID, threadID, ow
 		}
 	}
 	page := AssistantMessagePage{Messages: items}
-	if len(items) > limit {
-		page.Messages = items[:limit]
-		page.NextCursor = strconv.FormatInt(page.Messages[limit-1].Sequence, 10)
+	if more {
+		page.NextCursor = strconv.FormatInt(items[len(items)-1].Sequence, 10)
 	}
 	return page, nil
 }
@@ -504,6 +533,12 @@ func (s *Store) UpdateAssistantMessage(ctx context.Context, storyID, threadID, m
 		return AssistantMessage{}, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE assistant_threads SET updated_at=now() WHERE id=$1`, threadID); err != nil {
+		return AssistantMessage{}, err
+	}
+	if err := s.consumeAssistantBytes(ctx, tx, owner, len(in.Parts)+len(metadata)); err != nil {
+		return AssistantMessage{}, err
+	}
+	if err := messageBudget.within(ctx, tx, threadID); err != nil {
 		return AssistantMessage{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
